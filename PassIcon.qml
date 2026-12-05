@@ -1,6 +1,7 @@
 import QtQuick
 import QtQuick.Shapes
 import qs.Commons
+import qs.Commons as Commons
 
 // Plugin mark: a shield with a keyhole cut out.
 // A filled glyph with the details knocked out, drawn on the 24-unit grid the
@@ -9,7 +10,7 @@ Item {
   id: root
 
   property real iconSize: Style.font.icon
-  property color color: Color.foreground
+  property color color: Commons.Color.foreground
 
   implicitWidth: iconSize
   implicitHeight: iconSize

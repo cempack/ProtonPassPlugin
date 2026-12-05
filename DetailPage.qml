@@ -42,12 +42,13 @@ FocusScope {
   readonly property bool hasUser: !!item && String(item.username || item.email || "") !== ""
   readonly property bool hasTotp: (!!item && item.hasTotp === true) || (!!inspector && inspector.hasTotp === true)
   readonly property string website: Model.primaryUrl(item)
+  readonly property var liveTotp: Model.liveCode(pass.liveCodes, item, pass.now)
   readonly property string totpCode: {
     var codes = pass.totpCodes || {}
-    var live = Model.liveCode(pass.liveCodes, item, pass.now)
-    return String(codes.totp || (live ? live.code : ""))
+    return String(codes.totp || (liveTotp ? liveTotp.code : ""))
   }
-  readonly property int totpRemaining: Model.totpSecondsRemaining(pass.now, 30)
+  readonly property int totpPeriod: liveTotp && liveTotp.period > 0 ? liveTotp.period : 30
+  readonly property int totpRemaining: liveTotp ? liveTotp.remaining : Model.totpSecondsRemaining(pass.now, totpPeriod)
 
   onItemChanged: {
     fieldCursor = -1
@@ -83,17 +84,30 @@ FocusScope {
     if (field.kind === "totp") {
       var codes = pass.totpCodes || {}
       var code = String(codes[String(field.field || "totp")] || codes.totp || "")
-      if (code !== "") pass.copyText(code, "2FA code")
+      if (code !== "") pass.copyText(code, "2FA code", true)
       return
     }
     var name = String(field.field || "")
     if (name !== "") pass.copyField(item, name, String(field.label || Model.fieldLabel(name)))
-    else if (String(field.value || "") !== "") pass.copyText(field.value, String(field.label || "Value"))
+    else if (String(field.value || "") !== "") pass.copyText(field.value, String(field.label || "Value"), field.kind === "secret")
   }
 
   function copyTotp() {
-    if (totpCode !== "") pass.copyText(totpCode, "2FA code")
+    if (totpCode !== "") pass.copyText(totpCode, "2FA code", true)
     else if (hasTotp) pass.notify("2FA code is still loading", "info")
+  }
+
+  function fillField(field) {
+    if (!field || !item) return
+    if (field.kind === "totp") {
+      var codes = pass.totpCodes || {}
+      var code = String(codes[String(field.field || "totp")] || codes.totp || "")
+      if (code !== "") panel.fillText(code, "2FA code")
+      return
+    }
+    var name = String(field.field || "")
+    if (name !== "") panel.fillField(item, name, String(field.label || Model.fieldLabel(name)))
+    else if (String(field.value || "") !== "") panel.fillText(field.value, String(field.label || "Value"))
   }
 
   function fieldRowAt(index) {
@@ -126,14 +140,21 @@ FocusScope {
     } else if (event.key === Qt.Key_Up || event.text === "k") {
       moveField(-1)
     } else if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter) {
-      if (fieldCursor >= 0) copyField(fields[fieldCursor])
-      else if (hasPassword) panel.copy(item, "password")
+      if (fieldCursor >= 0) {
+        if (panel.canAutofill) fillField(fields[fieldCursor])
+        else copyField(fields[fieldCursor])
+      } else if (hasPassword) {
+        if (panel.canAutofill) panel.fill(item, "password")
+        else panel.copy(item, "password")
+      }
     } else if (event.key === Qt.Key_Space) {
       if (fieldCursor >= 0) toggleReveal(fields[fieldCursor])
     } else if (ctrl && event.key === Qt.Key_O) {
       panel.openWebsite(item)
     } else if (!ctrl && event.text === "c" && hasPassword) {
       panel.copy(item, "password")
+    } else if (!ctrl && event.text === "f" && hasPassword && panel.canAutofill) {
+      panel.fill(item, "password")
     } else if (!ctrl && event.text === "u" && hasUser) {
       panel.copy(item, "username")
     } else if (!ctrl && event.text === "t") {
@@ -153,6 +174,12 @@ FocusScope {
     boundsBehavior: Flickable.StopAtBounds
     ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
 
+    WheelHandler {
+      acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
+      target: null
+      onWheel: function(event) { Util.wheelScroll(scroller, event, Style.space(40) * 3) }
+    }
+
     Column {
       id: content
       width: scroller.width
@@ -165,7 +192,8 @@ FocusScope {
 
         Favicon {
           item: root.item
-          size: Style.space(46)
+          active: panel.opened
+          size: Style.space(42)
           foreground: panel.foreground
           fontFamily: panel.fontFamily
         }
@@ -180,7 +208,7 @@ FocusScope {
             textFormat: Text.PlainText
             color: panel.foreground
             font.family: panel.fontFamily
-            font.pixelSize: Style.font.title + 2
+            font.pixelSize: Style.font.title + 1
             font.bold: true
             elide: Text.ElideRight
           }
@@ -190,6 +218,7 @@ FocusScope {
             text: root.item
               ? [Model.itemTypeLabel(root.item.itemType), String(root.item.vaultName || "")].filter(function(s) { return s !== "" }).join(" · ")
               : ""
+            textFormat: Text.PlainText
             color: panel.dim
             font.family: panel.fontFamily
             font.pixelSize: Style.font.caption
@@ -200,9 +229,11 @@ FocusScope {
             Layout.fillWidth: true
             visible: root.website !== ""
             text: Model.displayHost(root.website) + "  󰏌"
-            color: siteMouse.containsMouse ? panel.foreground : panel.accent
+            textFormat: Text.PlainText
+            color: siteMouse.containsMouse ? panel.foreground : Util.mix(panel.foreground, panel.accent, 0.35)
             font.family: panel.fontFamily
             font.pixelSize: Style.font.caption
+            font.underline: siteMouse.containsMouse
             elide: Text.ElideRight
 
             MouseArea {
@@ -219,14 +250,25 @@ FocusScope {
       // Quick actions.
       Flow {
         width: parent.width
-        spacing: Style.space(6)
+        spacing: Style.spacing.md
 
+        Button {
+          visible: root.hasPassword && panel.canAutofill
+          text: root.hasUser && !panel.targetIsTerminal ? "Fill login" : "Fill"
+          iconText: "󰌋"
+          tooltipText: root.hasUser && !panel.targetIsTerminal ? "Fill username & password" : "Fill password (f)"
+          selected: true
+          bordered: true
+          foreground: panel.foreground
+          fontFamily: panel.fontFamily
+          onClicked: panel.fill(root.item, root.hasUser && !panel.targetIsTerminal ? "login" : "password")
+        }
         Button {
           visible: root.hasPassword
           text: "Password"
           iconText: "󰆏"
           tooltipText: "Copy password (c)"
-          selected: true
+          selected: !panel.canAutofill
           bordered: true
           foreground: panel.foreground
           fontFamily: panel.fontFamily
@@ -246,11 +288,11 @@ FocusScope {
           visible: root.hasTotp
           text: "2FA"
           iconText: "󰦯"
-          tooltipText: "Copy 2FA code (t)"
+          tooltipText: panel.canAutofill ? "Fill 2FA code" : "Copy 2FA code (t)"
           bordered: true
           foreground: panel.foreground
           fontFamily: panel.fontFamily
-          onClicked: root.copyTotp()
+          onClicked: panel.canAutofill ? panel.fillCode(root.item) : root.copyTotp()
         }
         Button {
           visible: root.website !== ""
@@ -269,8 +311,11 @@ FocusScope {
         visible: root.hasTotp
         width: parent.width
         implicitHeight: totpRow.implicitHeight + Style.space(18)
-        radius: Style.cornerRadius + 2
-        color: Qt.rgba(panel.foreground.r, panel.foreground.g, panel.foreground.b, totpMouse.containsMouse ? 0.10 : 0.06)
+        radius: Style.cornerRadius
+        color: Qt.rgba(panel.foreground.r, panel.foreground.g, panel.foreground.b, totpMouse.containsMouse ? 0.10 : 0.05)
+        border.width: Style.spacing.hairline
+        border.color: Qt.rgba(panel.foreground.r, panel.foreground.g, panel.foreground.b, totpMouse.containsMouse ? 0.18 : 0.09)
+        Behavior on color { ColorAnimation { duration: Style.duration(100); easing.type: Easing.OutCubic } }
 
         RowLayout {
           id: totpRow
@@ -284,6 +329,7 @@ FocusScope {
             spacing: 0
             Text {
               text: "2FA CODE"
+              textFormat: Text.PlainText
               color: panel.dim
               font.family: panel.fontFamily
               font.pixelSize: Style.font.caption
@@ -292,6 +338,7 @@ FocusScope {
             }
             Text {
               text: root.totpCode !== "" ? Model.formatCode(root.totpCode) : "··· ···"
+              textFormat: Text.PlainText
               color: root.totpRemaining <= 5 && root.totpCode !== "" ? panel.urgent : panel.foreground
               opacity: root.totpCode !== "" ? 1 : 0.45
               font.family: panel.fontFamily
@@ -304,7 +351,7 @@ FocusScope {
           TotpRing {
             visible: root.totpCode !== ""
             size: Style.space(26)
-            fraction: root.totpRemaining / 30
+            fraction: root.totpPeriod > 0 ? root.totpRemaining / root.totpPeriod : 0
             remaining: root.totpRemaining
             foreground: panel.foreground
             urgent: panel.urgent
@@ -312,6 +359,7 @@ FocusScope {
           Text {
             visible: root.totpCode !== ""
             text: root.totpRemaining + "s"
+            textFormat: Text.PlainText
             color: panel.dim
             font.family: panel.fontFamily
             font.pixelSize: Style.font.caption
@@ -323,7 +371,7 @@ FocusScope {
           anchors.fill: parent
           hoverEnabled: true
           cursorShape: Qt.PointingHandCursor
-          onClicked: root.copyTotp()
+          onClicked: panel.canAutofill ? panel.fillCode(root.item) : root.copyTotp()
         }
       }
 
@@ -331,14 +379,15 @@ FocusScope {
       Text {
         visible: pass.inspecting && !root.inspector
         text: "Loading item…"
+        textFormat: Text.PlainText
         color: panel.dim
         font.family: panel.fontFamily
         font.pixelSize: Style.font.body
         SequentialAnimation on opacity {
-          running: pass.inspecting
+          running: pass.inspecting && root.visible && Style.duration(650) > 0
           loops: Animation.Infinite
-          NumberAnimation { from: 0.35; to: 1; duration: 650 }
-          NumberAnimation { from: 1; to: 0.35; duration: 650 }
+          NumberAnimation { from: 0.35; to: 1; duration: Style.duration(650); easing.type: Easing.OutCubic }
+          NumberAnimation { from: 1; to: 0.35; duration: Style.duration(650); easing.type: Easing.OutCubic }
         }
       }
 
@@ -404,6 +453,7 @@ FocusScope {
 
                   Text {
                     text: String(fieldRow.modelData.label || "")
+                    textFormat: Text.PlainText
                     color: panel.dim
                     font.family: panel.fontFamily
                     font.pixelSize: Style.font.caption

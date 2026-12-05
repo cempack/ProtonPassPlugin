@@ -14,8 +14,10 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
+import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import IO, Optional
 
@@ -45,6 +47,7 @@ class LockOpenError(Exception):
 
 
 _keyring_ready = False
+_keyring_lock = threading.Lock()
 
 
 def ensure_omarchy_keyring() -> None:
@@ -52,15 +55,18 @@ def ensure_omarchy_keyring() -> None:
     global _keyring_ready
     if _keyring_ready:
         return
-    try:
-        import ensure_keyring
+    with _keyring_lock:
+        if _keyring_ready:
+            return
+        try:
+            import ensure_keyring
 
-        ensure_keyring.repair_file()
-        ensure_keyring.ensure_collection()
-    except Exception:
-        # pass-cli still runs; a missing collection is reported as locked/unauthenticated.
-        return
-    _keyring_ready = True
+            ensure_keyring.repair_file()
+            ensure_keyring.ensure_collection()
+        except Exception:
+            # pass-cli still runs; a missing collection is reported as locked/unauthenticated.
+            return
+        _keyring_ready = True
 
 
 def session_dir() -> str:
@@ -105,6 +111,20 @@ def run_cli(cli: str, args: list[str], timeout: Optional[float] = None) -> subpr
             returncode=124,
             stdout=_timeout_text(exc.stdout),
             stderr=_timeout_text(exc.stderr) or "timeout waiting for pass-cli",
+        )
+    except FileNotFoundError as exc:
+        return subprocess.CompletedProcess(
+            [cli, *args],
+            returncode=127,
+            stdout="",
+            stderr=str(exc) or "command not found",
+        )
+    except OSError as exc:
+        return subprocess.CompletedProcess(
+            [cli, *args],
+            returncode=126,
+            stdout="",
+            stderr=str(exc) or "could not execute pass-cli",
         )
 
 
@@ -189,17 +209,33 @@ CONTENT_TAGS = {
 METADATA_KEYS = ("id", "share_id", "vault_id", "state", "create_time", "modify_time")
 
 
+def _canonical_item_type(value: str) -> str:
+    cleaned = value.strip().lower().replace("_", "-")
+    cleaned = "-".join(cleaned.split())
+    if cleaned == "creditcard":
+        return "credit-card"
+    if cleaned in ("sshkey", "ssh"):
+        return "ssh-key"
+    return cleaned
+
+
 def _content(item: dict) -> dict:
     content = item.get("content")
     return content if isinstance(content, dict) else {}
 
 
 def _tagged(item: dict) -> tuple[str, dict]:
-    inner = _content(item).get("content")
-    if isinstance(inner, dict):
+    content = _content(item)
+    inner = content.get("content")
+    container = inner if isinstance(inner, dict) else content
+    if isinstance(container, dict):
         for tag, kind in CONTENT_TAGS.items():
-            payload = inner.get(tag)
-            if tag in inner:
+            if tag in container:
+                payload = container.get(tag)
+                return kind, payload if isinstance(payload, dict) else {}
+            lower_tag = tag[0].lower() + tag[1:]
+            if lower_tag in container:
+                payload = container.get(lower_tag)
                 return kind, payload if isinstance(payload, dict) else {}
     return "", {}
 
@@ -208,12 +244,31 @@ def _text(value) -> str:
     return value.strip() if isinstance(value, str) else ""
 
 
+def _extra_totp_uri(item: dict) -> str:
+    extras = _content(item).get("extra_fields")
+    if not isinstance(extras, list):
+        extras = item.get("extra_fields")
+    if not isinstance(extras, list):
+        return ""
+    for entry in extras:
+        if not isinstance(entry, dict):
+            continue
+        field_content = entry.get("content")
+        if not isinstance(field_content, dict):
+            continue
+        for key in ("Totp", "totp"):
+            uri = _text(field_content.get(key))
+            if uri:
+                return uri
+    return ""
+
+
 def sanitize_item(item: dict, vault_name: str) -> Optional[dict]:
     """Reduce a pass-cli item (with or without secrets) to display metadata only."""
     if not isinstance(item, dict) or not _text(item.get("id")):
         return None
     tagged_type, payload = _tagged(item)
-    item_type = _text(item.get("item_type")) or tagged_type or "custom"
+    item_type = _canonical_item_type(_text(item.get("item_type"))) or tagged_type or "custom"
     out = {key: _text(item.get(key)) for key in METADATA_KEYS}
     out["title"] = _text(item.get("title")) or _text(_content(item).get("title"))
     out["item_type"] = item_type
@@ -221,12 +276,30 @@ def sanitize_item(item: dict, vault_name: str) -> Optional[dict]:
     flags = item.get("flags")
     out["flags"] = [str(flag) for flag in flags if isinstance(flag, (str, int))] if isinstance(flags, list) else []
     if item_type == "login":
-        out["username"] = _text(payload.get("username"))
-        out["email"] = _text(payload.get("email"))
-        urls = payload.get("urls")
+        out["username"] = _text(payload.get("username")) or _text(item.get("username"))
+        out["email"] = _text(payload.get("email")) or _text(item.get("email"))
+        urls = payload.get("urls") if isinstance(payload.get("urls"), list) else item.get("urls")
         out["urls"] = [_text(url) for url in urls if _text(url)] if isinstance(urls, list) else []
-        out["has_totp"] = bool(_text(payload.get("totp_uri")))
+        out["has_totp"] = bool(
+            _text(payload.get("totp_uri"))
+            or _text(payload.get("totpUri"))
+            or _extra_totp_uri(item)
+            or item.get("has_totp") is True
+        )
         out["complete"] = bool(payload)
+    elif item_type == "alias":
+        out["email"] = (
+            _text(item.get("alias_email"))
+            or _text(item.get("aliasEmail"))
+            or _text(payload.get("email"))
+            or _text(payload.get("alias_email"))
+            or _text(payload.get("aliasEmail"))
+            or _text(_content(item).get("alias_email"))
+            or _text(item.get("email"))
+        )
+        out["complete"] = bool(out["email"])
+    elif _extra_totp_uri(item) or item.get("has_totp") is True:
+        out["has_totp"] = True
     return out
 
 
@@ -248,7 +321,7 @@ def list_vault_items(cli: str, vault: dict) -> dict:
         return {"ok": False, "status": "error", "name": name, "shareId": "", "items": []}
     args = ["item", "list", f"--share-id={share_id}", "--filter-state", "active", "--output", "json"]
     result = run_cli(cli, [*args, "--show-secrets"])
-    if result.returncode != 0 and classify(result.stderr or result.stdout or "", result.returncode) == "error":
+    if result.returncode not in (0, 124) and classify(result.stderr or result.stdout or "", result.returncode) == "error":
         # Some sessions (agent / access-token logins) refuse --show-secrets; metadata still lists.
         result = run_cli(cli, args)
     if result.returncode != 0:
@@ -305,8 +378,11 @@ def try_acquire_lock() -> Optional[IO[str]]:
     except OSError as exc:
         raise LockOpenError("Could not open fetch lock") from exc
 
+    fd: Optional[IO[str]] = None
     try:
         st = os.fstat(raw_fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise LockOpenError("Fetch lock is not a regular file")
         if st.st_uid != os.getuid():
             raise LockOpenError("Fetch lock owned by another user")
         os.fchmod(raw_fd, 0o600)
@@ -316,14 +392,13 @@ def try_acquire_lock() -> Optional[IO[str]]:
             fcntl.flock(fd.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             fd.close()
+            fd = None
             return None
         return fd
-    except LockOpenError:
-        if raw_fd >= 0:
-            os.close(raw_fd)
-        raise
     except Exception:
-        if raw_fd >= 0:
+        if fd is not None:
+            fd.close()
+        elif raw_fd >= 0:
             os.close(raw_fd)
         raise
 
@@ -338,7 +413,7 @@ def release_lock(fd: Optional[IO[str]]) -> None:
 
 
 def scan(cli: str) -> int:
-    if shutil.which(cli) is None and not os.path.isfile(cli):
+    if shutil.which(cli) is None and not (os.path.isfile(cli) and os.access(cli, os.X_OK)):
         fail("missing", "pass-cli is not installed", 127)
         return 0
 

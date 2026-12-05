@@ -3,16 +3,16 @@ import QtQuick.Layouts
 import qs.Commons
 import qs.Ui
 
-// Type chips with counts (All, 2FA, Logins, …) and a vault picker when there is
-// more than one vault. Ctrl+←/→ in the search field cycles the chips.
+// Quiet type tabs (All, 2FA, Logins, …) and an optional vault selector when
+// there is more than one vault. Ctrl+←/→ in the search field cycles the tabs.
 ColumnLayout {
   id: root
 
   property var panel: null
   property var pass: null
 
-  spacing: Style.space(6)
-  visible: pass.items.length > 0
+  spacing: Style.spacing.md
+  visible: pass.items.length > 0 && (panel.chips.length > 1 || panel.vaults.length > 1)
 
   Dropdown {
     Layout.fillWidth: true
@@ -34,6 +34,7 @@ ColumnLayout {
   Flickable {
     id: strip
     Layout.fillWidth: true
+    visible: panel.chips.length > 1
     implicitHeight: chipRow.implicitHeight
     contentWidth: chipRow.implicitWidth
     contentHeight: chipRow.implicitHeight
@@ -57,7 +58,7 @@ ColumnLayout {
 
     Row {
       id: chipRow
-      spacing: Style.space(5)
+      spacing: Style.spacing.xs
 
       Repeater {
         id: chipRepeater
@@ -69,44 +70,41 @@ ColumnLayout {
           readonly property string key: modelData.key
           readonly property bool selected: panel.filter === key
 
-          implicitWidth: chipContent.implicitWidth + Style.space(16)
-          implicitHeight: chipContent.implicitHeight + Style.space(8)
-          radius: height / 2
+          implicitWidth: chipContent.implicitWidth + Style.space(14)
+          implicitHeight: chipContent.implicitHeight + Style.space(6)
+          radius: Style.cornerRadius
           color: selected
-            ? Qt.rgba(panel.accent.r, panel.accent.g, panel.accent.b, 0.22)
-            : Qt.rgba(panel.foreground.r, panel.foreground.g, panel.foreground.b, chipMouse.containsMouse ? 0.10 : 0.05)
-          border.width: selected ? 1 : 0
-          border.color: panel.accent
+            ? Style.selectedFillFor(panel.foreground, panel.accent)
+            : (chipMouse.containsMouse
+                ? Style.hoverFillFor(panel.foreground, panel.accent)
+                : "transparent")
+          border.width: selected ? Style.selectedBorderWidth : 0
+          border.color: Style.selectedBorderFor(panel.foreground, panel.accent)
 
-          Behavior on color { ColorAnimation { duration: 120 } }
+          Behavior on color { ColorAnimation { duration: Style.duration(120); easing.type: Easing.OutCubic } }
 
           Row {
             id: chipContent
             anchors.centerIn: parent
-            spacing: Style.space(5)
+            spacing: Style.space(4)
 
             Text {
               anchors.verticalCenter: parent.verticalCenter
-              text: chip.modelData.glyph
-              color: chip.selected ? panel.accent : panel.dim
-              font.family: panel.fontFamily
-              font.pixelSize: Style.font.caption + 1
-            }
-            Text {
-              anchors.verticalCenter: parent.verticalCenter
               text: chip.modelData.label
-              color: chip.selected ? panel.foreground : panel.dim
+              textFormat: Text.PlainText
+              color: chip.selected ? panel.foreground : (chipMouse.containsMouse ? panel.foreground : panel.dim)
               font.family: panel.fontFamily
               font.pixelSize: Style.font.caption
               font.bold: chip.selected
             }
             Text {
               anchors.verticalCenter: parent.verticalCenter
+              visible: chip.selected && chip.modelData.count > 0
               text: String(chip.modelData.count)
+              textFormat: Text.PlainText
               color: panel.dim
-              opacity: 0.75
               font.family: panel.fontFamily
-              font.pixelSize: Style.font.caption
+              font.pixelSize: Math.max(9, Style.font.caption - 1)
             }
           }
 

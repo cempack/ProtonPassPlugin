@@ -2,6 +2,7 @@ import QtQuick
 import Quickshell
 import Quickshell.Wayland
 import qs.Commons
+import qs.Commons as Commons
 import qs.Ui
 import "Model.js" as Model
 
@@ -19,10 +20,10 @@ Panel {
   readonly property var barIdentity: hostWidget || root
 
   // ── Theme ───────────────────────────────────────────────────────────────────
-  readonly property color foreground: bar ? bar.foreground : Color.foreground
-  readonly property color urgent: bar ? bar.urgent : Color.urgent
-  readonly property color accent: Color.accent
-  readonly property color dim: Qt.darker(foreground, 1.55)
+  readonly property color foreground: bar ? bar.foreground : Commons.Color.foreground
+  readonly property color urgent: bar ? bar.urgent : Commons.Color.urgent
+  readonly property color accent: Commons.Color.accent
+  readonly property color dim: Util.alpha(foreground, 0.58)
   readonly property color faint: Qt.rgba(foreground.r, foreground.g, foreground.b, 0.08)
   readonly property string fontFamily: bar ? bar.fontFamily : Style.font.family
 
@@ -37,7 +38,24 @@ Panel {
   property bool closeAfterCopy: true
   property string snapshotAppId: ""
   property string snapshotTitle: ""
+  property var activeTarget: null
   property string createPassword: ""
+  property bool _pendingListAlias: false
+  property var _pendingHandoffTarget: null
+  property var _pendingHandoffItem: null
+
+  readonly property bool canAutofill: !!(activeTarget && activeTarget.eligible === true)
+  readonly property bool targetIsTerminal: !!(activeTarget && activeTarget.isTerminal === true)
+  readonly property string targetLabel: {
+    if (!canAutofill) return ""
+    if (typeof Model.detectSsoProvider === "function") {
+      var sso = String(Model.detectSsoProvider(activeTarget) || "")
+      if (sso !== "") return sso
+    } else if (activeTarget && activeTarget.ssoProvider) {
+      return String(activeTarget.ssoProvider)
+    }
+    return Model.targetAppLabel(activeTarget)
+  }
 
   readonly property var toplevel: ToplevelManager.activeToplevel
   readonly property bool blocked: pass.needsSignIn || pass.status === "missing"
@@ -49,8 +67,12 @@ Panel {
   readonly property var scoped: Model.filterItems(pass.items, filter, vault)
   readonly property var ranked: Model.recentlyUsed(scoped)
   readonly property bool searching: debouncedQuery.trim() !== ""
-  readonly property var suggested: searching || filter !== "all"
-    ? [] : Model.suggestedItems(scoped, snapshotAppId, snapshotTitle, 4)
+  readonly property var suggested: {
+    if (searching || filter !== "all") return []
+    if (activeTarget && typeof Model.detectSsoProvider === "function")
+      return Model.suggestedItems(scoped, activeTarget, 4)
+    return Model.suggestedItems(scoped, snapshotAppId, snapshotTitle, 4)
+  }
   readonly property var listModel: searching
     ? Model.buildListRows([{ title: "", items: Model.searchItems(ranked, debouncedQuery) }])
     : Model.buildListRows([
@@ -68,6 +90,8 @@ Panel {
 
   function open() {
     snapshotActiveContext()
+    activeTarget = null
+    pass.inspectTarget()
     resetList(true)
     root.controller.show()
     pass.ensureFresh()
@@ -118,6 +142,7 @@ Panel {
       query = ""
       debouncedQuery = ""
       filter = "all"
+      if (listPage) listPage.clearSearch()
     }
     if (listPage) listPage.resetScroll()
   }
@@ -131,6 +156,7 @@ Panel {
       pass.clearNotice()
       resetList(true)
       createPassword = ""
+      _pendingListAlias = false
       pass.generated = ""
       createPage.prepare("", "", "")
     }
@@ -192,12 +218,108 @@ Panel {
 
   // ── Actions ─────────────────────────────────────────────────────────────────
 
-  // Enter: copy the password for logins, open everything else.
+  function rowHint(item) {
+    if (!item) return ""
+    if (canAutofill) {
+      var action = Model.primaryAutofillAction(item, activeTarget)
+      return "↵ " + action.label
+    }
+    if (Model.canonicalItemType(item.itemType) === "alias" && String(item.email || "") !== "")
+      return "↵ copy"
+    return Model.primaryCopyField(item) ? "↵ copy" : "↵ open"
+  }
+
+  // Enter: autofill when a non-browser target window is ready; otherwise copy
+  // the password for logins (or email for aliases) and open details for everything else.
   function activate(item) {
     var target = item || cursorItem
     if (!target) return
+    if (canAutofill) {
+      var action = Model.primaryAutofillAction(target, activeTarget)
+      if (action.mode !== "open") {
+        fill(target, action.mode, action.field || "")
+        return
+      }
+      openDetail(target)
+      return
+    }
+    if (Model.canonicalItemType(target.itemType) === "alias" && String(target.email || "") !== "") {
+      pass.touchItem(target)
+      pass.copyText(target.email, "Alias", false)
+      return
+    }
     if (Model.primaryCopyField(target)) copy(target, "password")
     else openDetail(target)
+  }
+
+  function fillMyEmail() {
+    var addr = String(pass.email || "").trim()
+    if (addr === "") return pass.notify("Account email not loaded yet", "info")
+    if (canAutofill) fillText(addr, "Email")
+    else pass.copyText(addr, "Email", false)
+  }
+
+  function createAndUseAlias() {
+    if (pass.creatingAlias) return
+    _pendingListAlias = true
+    var prefix = Model.aliasPrefixFor(
+      (activeTarget && (activeTarget.ssoProvider || activeTarget.appClass || activeTarget.title)) || query.trim() || "omarchy"
+    )
+    pass.notify("Creating hide-my-email alias…", "info")
+    if (!pass.createAlias(prefix, vault)) {
+      _pendingListAlias = false
+      pass.notify("Could not create alias", "error")
+    }
+  }
+
+  function fill(item, mode, fieldOverride) {
+    var target = item || cursorItem
+    if (!target) return
+    if (!canAutofill) {
+      if (mode === "totp") copyCode(target)
+      else if (mode === "username" || mode === "email") copy(target, "username")
+      else if (mode === "field" && fieldOverride) copy(target, fieldOverride)
+      else copy(target, "password")
+      return
+    }
+    if (pass.filling) return
+    var fillMode = String(mode || "password")
+    var opts = {}
+    if (fieldOverride) opts.field = String(fieldOverride)
+    if (fillMode === "totp") {
+      if (target.hasTotp !== true) return pass.notify("No 2FA on this item", "error")
+      var live = pass.liveCodes[Model.itemKey(target)]
+      if (live && live.code) opts.value = live.code
+    }
+    var capturedTarget = activeTarget
+    if ((fillMode === "password" || fillMode === "login") && target.hasTotp === true) {
+      _pendingHandoffTarget = capturedTarget
+      _pendingHandoffItem = target
+    } else {
+      _pendingHandoffTarget = null
+      _pendingHandoffItem = null
+    }
+    close()
+    if (!pass.autofillItem(capturedTarget, target, fillMode, opts)) {
+      _pendingHandoffTarget = null
+      _pendingHandoffItem = null
+    }
+  }
+
+  function fillField(item, field, label) {
+    if (!item || !canAutofill) return
+    close()
+    pass.autofillItem(activeTarget, item, "field", { field: field, label: label })
+  }
+
+  function fillCode(item) {
+    fill(item, "totp")
+  }
+
+  function fillText(value, label) {
+    if (!canAutofill) return pass.copyText(value, label, true)
+    close()
+    pass.autofillText(activeTarget, value, label, false)
   }
 
   function copy(item, field) {
@@ -206,7 +328,7 @@ Panel {
       var value = String(item.username || item.email || "")
       if (value === "") return pass.notify("No username on this item", "error")
       pass.touchItem(item)
-      pass.copyText(value, item.username ? "Username" : "Email")
+      pass.copyText(value, item.username ? "Username" : "Email", false)
       return
     }
     pass.copyField(item, field, Model.fieldLabel(field))
@@ -301,8 +423,48 @@ Panel {
 
   Connections {
     target: pass
+    ignoreUnknownSignals: true
     function onCopied(label) {
       if (root.closeAfterCopy && root.page === "list") root.close()
+    }
+    function onFilled(label) {
+      if (root._pendingHandoffItem && root._pendingHandoffTarget) {
+        var handoffPayload = JSON.stringify({ target: root._pendingHandoffTarget, item: root._pendingHandoffItem })
+        root._pendingHandoffTarget = null
+        root._pendingHandoffItem = null
+        Quickshell.execDetached(["omarchy-shell", "-q", "io.github.cempack.proton-pass.autofill", "handoffTotp", handoffPayload])
+      }
+    }
+    function onAutofillFailed(msg) {
+      root._pendingHandoffTarget = null
+      root._pendingHandoffItem = null
+      if (msg && !root.opened) {
+        var payload = JSON.stringify({ tone: "error", text: String(msg), durationMs: 2800 })
+        Quickshell.execDetached(["omarchy-shell", "-q", "io.github.cempack.proton-pass.autofill", "flash", payload])
+      }
+    }
+    function onFillingChanged() {
+      if (!pass.filling) Qt.callLater(function() {
+        root._pendingHandoffTarget = null
+        root._pendingHandoffItem = null
+      })
+    }
+    function onTargetInspected(target) {
+      root.activeTarget = target
+    }
+    function onAliasCreated(aliasEmail) {
+      if (!root._pendingListAlias) return
+      root._pendingListAlias = false
+      if (root.canAutofill) root.fillText(aliasEmail, "Alias")
+      else pass.copyText(aliasEmail, "Alias", false)
+    }
+    function onAliasFailed() {
+      root._pendingListAlias = false
+    }
+    function onCreatingAliasChanged() {
+      if (!pass.creatingAlias) Qt.callLater(function() {
+        if (root._pendingListAlias) root._pendingListAlias = false
+      })
     }
     function onCreated() {
       root.createPassword = ""
@@ -367,7 +529,11 @@ Panel {
         StatusPage {
           id: statusPage
           anchors.fill: parent
-          visible: root.blocked
+          readonly property bool activePage: root.blocked
+          visible: activePage || opacity > 0.01
+          enabled: activePage
+          opacity: activePage ? 1 : 0
+          Behavior on opacity { NumberAnimation { duration: Style.duration(120); easing.type: Easing.OutCubic } }
           panel: root
           pass: pass
         }
@@ -375,7 +541,11 @@ Panel {
         ListPage {
           id: listPage
           anchors.fill: parent
-          visible: !root.blocked && root.page === "list"
+          readonly property bool activePage: !root.blocked && root.page === "list"
+          visible: activePage || opacity > 0.01
+          enabled: activePage
+          opacity: activePage ? 1 : 0
+          Behavior on opacity { NumberAnimation { duration: Style.duration(120); easing.type: Easing.OutCubic } }
           panel: root
           pass: pass
         }
@@ -383,7 +553,11 @@ Panel {
         DetailPage {
           id: detailPage
           anchors.fill: parent
-          visible: !root.blocked && root.page === "detail"
+          readonly property bool activePage: !root.blocked && root.page === "detail"
+          visible: activePage || opacity > 0.01
+          enabled: activePage
+          opacity: activePage ? 1 : 0
+          Behavior on opacity { NumberAnimation { duration: Style.duration(120); easing.type: Easing.OutCubic } }
           panel: root
           pass: pass
         }
@@ -391,7 +565,11 @@ Panel {
         GeneratorPage {
           id: generatorPage
           anchors.fill: parent
-          visible: !root.blocked && root.page === "generator"
+          readonly property bool activePage: !root.blocked && root.page === "generator"
+          visible: activePage || opacity > 0.01
+          enabled: activePage
+          opacity: activePage ? 1 : 0
+          Behavior on opacity { NumberAnimation { duration: Style.duration(120); easing.type: Easing.OutCubic } }
           panel: root
           pass: pass
         }
@@ -399,7 +577,11 @@ Panel {
         CreatePage {
           id: createPage
           anchors.fill: parent
-          visible: !root.blocked && root.page === "create"
+          readonly property bool activePage: !root.blocked && root.page === "create"
+          visible: activePage || opacity > 0.01
+          enabled: activePage
+          opacity: activePage ? 1 : 0
+          Behavior on opacity { NumberAnimation { duration: Style.duration(120); easing.type: Easing.OutCubic } }
           panel: root
           pass: pass
         }

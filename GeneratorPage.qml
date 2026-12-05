@@ -27,9 +27,10 @@ FocusScope {
   })
   readonly property var strength: Model.generatorStrength(options)
   readonly property color strengthColor: strength.level <= 1 ? panel.urgent
-    : strength.level === 2 ? Qt.tint(panel.urgent, Qt.rgba(panel.accent.r, panel.accent.g, panel.accent.b, 0.5))
-    : panel.accent
-  readonly property color symbolColor: Qt.tint(panel.foreground, Qt.rgba(panel.urgent.r, panel.urgent.g, panel.urgent.b, 0.6))
+    : strength.level === 2 ? Util.mix(panel.urgent, panel.foreground, 0.35)
+    : Util.mix(panel.foreground, panel.accent, 0.35)
+  readonly property color digitColor: Util.mix(panel.foreground, panel.accent, 0.45)
+  readonly property color symbolColor: Util.mix(panel.foreground, panel.urgent, 0.42)
 
   function regenerate() {
     pass.generate(options)
@@ -44,7 +45,11 @@ FocusScope {
   }
 
   function copy() {
-    if (pass.generated !== "") pass.copyText(pass.generated, mode === "passphrase" ? "Passphrase" : "Password")
+    if (pass.generated !== "") pass.copyText(pass.generated, mode === "passphrase" ? "Passphrase" : "Password", true)
+  }
+
+  function fill() {
+    if (pass.generated !== "") panel.fillText(pass.generated, mode === "passphrase" ? "Passphrase" : "Password")
   }
 
   function adjust(step) {
@@ -58,7 +63,7 @@ FocusScope {
     for (var i = 0; i < value.length; i++) {
       var ch = value.charAt(i)
       var safe = ch === "&" ? "&amp;" : ch === "<" ? "&lt;" : ch === ">" ? "&gt;" : ch === "\"" ? "&quot;" : ch
-      if (/[0-9]/.test(ch)) out += "<font color='" + panel.accent + "'>" + safe + "</font>"
+      if (/[0-9]/.test(ch)) out += "<font color='" + digitColor + "'>" + safe + "</font>"
       else if (/[^A-Za-z0-9]/.test(ch)) out += "<font color='" + symbolColor + "'>" + safe + "</font>"
       else out += safe
     }
@@ -73,7 +78,10 @@ FocusScope {
     } else if (panel.handleGlobalKey(event)) {
     } else if (event.key === Qt.Key_Escape || event.key === Qt.Key_Backspace) {
       panel.back()
-    } else if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter || event.text === "c") {
+    } else if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter) {
+      if (panel.canAutofill) fill()
+      else copy()
+    } else if (event.text === "c") {
       copy()
     } else if (event.text === "r" || event.key === Qt.Key_Space) {
       regenerate()
@@ -113,8 +121,11 @@ FocusScope {
     Rectangle {
       Layout.fillWidth: true
       implicitHeight: Math.max(Style.space(76), output.implicitHeight + Style.space(24))
-      radius: Style.cornerRadius + 2
-      color: Qt.rgba(panel.foreground.r, panel.foreground.g, panel.foreground.b, outputMouse.containsMouse ? 0.10 : 0.06)
+      radius: Style.cornerRadius
+      color: Qt.rgba(panel.foreground.r, panel.foreground.g, panel.foreground.b, outputMouse.containsMouse ? 0.10 : 0.05)
+      border.width: Style.spacing.hairline
+      border.color: Qt.rgba(panel.foreground.r, panel.foreground.g, panel.foreground.b, outputMouse.containsMouse ? 0.18 : 0.10)
+      Behavior on color { ColorAnimation { duration: Style.duration(100); easing.type: Easing.OutCubic } }
 
       Text {
         id: output
@@ -157,7 +168,7 @@ FocusScope {
           height: parent.height
           radius: parent.radius
           color: root.strengthColor
-          Behavior on width { NumberAnimation { duration: 180; easing.type: Easing.OutCubic } }
+          Behavior on width { NumberAnimation { duration: Style.duration(180); easing.type: Easing.OutCubic } }
         }
       }
 
@@ -166,6 +177,7 @@ FocusScope {
         Text {
           Layout.fillWidth: true
           text: root.strength.label
+          textFormat: Text.PlainText
           color: root.strengthColor
           font.family: panel.fontFamily
           font.pixelSize: Style.font.caption
@@ -173,6 +185,7 @@ FocusScope {
         }
         Text {
           text: "≈ " + root.strength.bits + " bits"
+          textFormat: Text.PlainText
           color: panel.dim
           font.family: panel.fontFamily
           font.pixelSize: Style.font.caption
@@ -190,12 +203,14 @@ FocusScope {
         Text {
           Layout.fillWidth: true
           text: root.mode === "passphrase" ? "Words" : "Length"
+          textFormat: Text.PlainText
           color: panel.foreground
           font.family: panel.fontFamily
           font.pixelSize: Style.font.body
         }
         Text {
           text: String(root.mode === "passphrase" ? root.words : root.length)
+          textFormat: Text.PlainText
           color: panel.foreground
           font.family: panel.fontFamily
           font.pixelSize: Style.font.body
@@ -282,14 +297,14 @@ FocusScope {
       }
       Button {
         Layout.fillWidth: true
-        text: "Copy"
-        iconText: "󰆏"
+        text: panel.canAutofill ? "Fill" : "Copy"
+        iconText: panel.canAutofill ? "󰌋" : "󰆏"
         enabled: pass.generated !== ""
         selected: true
         bordered: true
         foreground: panel.foreground
         fontFamily: panel.fontFamily
-        onClicked: root.copy()
+        onClicked: panel.canAutofill ? root.fill() : root.copy()
       }
     }
   }
@@ -306,6 +321,7 @@ FocusScope {
     Text {
       Layout.fillWidth: true
       text: option.label
+      textFormat: Text.PlainText
       color: panel.foreground
       font.family: panel.fontFamily
       font.pixelSize: Style.font.body

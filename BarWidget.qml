@@ -1,5 +1,4 @@
 import QtQuick
-import Quickshell.Io
 import qs.Commons
 import qs.Ui
 
@@ -40,6 +39,14 @@ BarWidget {
     if (panelLoader.item && panelLoader.item.refresh) panelLoader.item.refresh()
   }
 
+  function quickFill() {
+    if (root.bar && root.bar.shell && typeof root.bar.shell.toggle === "function") {
+      root.bar.shell.toggle(root.moduleName, "{}")
+    } else if (root.bar) {
+      root.bar.run("omarchy-shell shell toggle " + root.moduleName)
+    }
+  }
+
   implicitWidth: button.implicitWidth
   implicitHeight: button.implicitHeight
 
@@ -57,7 +64,7 @@ BarWidget {
     }
   }
 
-  IpcHandler {
+  ShellIpc {
     target: "io.github.cempack.proton-pass"
 
     function refresh(): void { root.broadcast("refresh") }
@@ -66,6 +73,7 @@ BarWidget {
     function show(): void { root.open() }
     function hide(): void { root.close() }
     function toggle(): void { root.togglePanel() }
+    function quickfill(): void { root.quickFill() }
   }
 
   BarIconButton {

@@ -21,7 +21,8 @@ function stringField(obj, keys) {
   if (!obj || typeof obj !== "object") return ""
   for (var i = 0; i < keys.length; i++) {
     var value = obj[keys[i]]
-    if (value !== undefined && value !== null && String(value) !== "") return String(value)
+    if (value !== undefined && value !== null && typeof value !== "object" && String(value) !== "")
+      return String(value)
   }
   return ""
 }
@@ -123,7 +124,8 @@ function urlsFrom(payload, raw) {
     : (raw && Array.isArray(raw.urls) ? raw.urls : [])
   var out = []
   for (var i = 0; i < source.length; i++) {
-    var url = String(source[i] || "").trim()
+    if (typeof source[i] !== "string") continue
+    var url = source[i].trim()
     if (url) out.push(url)
   }
   return out
@@ -142,13 +144,20 @@ function normalizeItem(raw, vaultName) {
   var type = itemTypeFrom(raw)
   var payload = type === "login" ? loginPayload(raw) : null
   var content = raw.content && typeof raw.content === "object" ? raw.content : null
+  var aliasPayload = type === "alias" ? taggedContent(content || raw).payload : null
   var title = stringField(raw, ["title"]) || stringField(content, ["title"])
   var username = type === "login"
     ? (stringField(payload, ["username"]) || stringField(raw, ["username"]))
     : ""
   var email = type === "login"
     ? (stringField(payload, ["email"]) || stringField(raw, ["email"]))
-    : ""
+    : (type === "alias"
+        ? (stringField(raw, ["alias_email", "aliasEmail", "email"])
+            || stringField(aliasPayload, ["alias_email", "aliasEmail", "email"])
+            || stringField(content, ["alias_email", "aliasEmail", "email"]))
+        : "")
+  var rawUsed = Number(raw.lastUsedAt || raw.last_used_at || 0)
+  var lastUsedAt = isFinite(rawUsed) && rawUsed > 0 ? rawUsed : 0
 
   return {
     id: id,
@@ -164,7 +173,7 @@ function normalizeItem(raw, vaultName) {
     modifyTime: stringField(raw, ["modify_time", "modifyTime"]),
     hasTotp: payload ? hasTotpFrom(payload) : (raw.has_totp === true || raw.hasTotp === true),
     state: stringField(raw, ["state"]) || "Active",
-    lastUsedAt: Number(raw.lastUsedAt || raw.last_used_at || 0) || 0,
+    lastUsedAt: lastUsedAt,
     previewed: raw.previewed === true || raw.complete === true
   }
 }
@@ -172,7 +181,7 @@ function normalizeItem(raw, vaultName) {
 function displayHost(url) {
   var s = String(url || "").trim()
   if (s === "") return ""
-  s = s.replace(/^[a-z][a-z0-9+.-]*:\/\//i, "").replace(/^www\./i, "")
+  s = s.replace(/^[a-z][a-z0-9+.-]*:\/\//i, "").replace(/^[^/@?#]*@/, "").replace(/^www\./i, "")
   var cut = s.search(/[/:?#]/)
   if (cut >= 0) s = s.slice(0, cut)
   return s
@@ -195,8 +204,18 @@ function hostFromTitle(title) {
   return ""
 }
 
+function isTwoPartCcTld(parts) {
+  return parts.length >= 2
+    && parts[parts.length - 1].length === 2
+    && !!SECOND_LEVEL_TLDS[parts[parts.length - 2]]
+}
+
 function parentHostname(host) {
   var parts = String(host || "").toLowerCase().split(".")
+  if (isTwoPartCcTld(parts)) {
+    if (parts.length < 4) return ""
+    return parts.slice(-3).join(".")
+  }
   if (parts.length < 3) return ""
   return parts.slice(-2).join(".")
 }
@@ -252,10 +271,14 @@ function nextFaviconIndex(count, index, failed) {
 function itemSubtitle(item) {
   if (!item) return ""
   var type = canonicalItemType(item.itemType)
+  var title = String(item.title || "").trim().toLowerCase()
   if (type && type !== "login") {
+    if (type === "alias") {
+      var aliasAddr = String(item.email || "").trim()
+      if (aliasAddr !== "" && aliasAddr.toLowerCase() !== title) return aliasAddr
+    }
     var label = itemTypeLabel(type)
     var vault = String(item.vaultName || "").trim()
-    var title = String(item.title || "").trim().toLowerCase()
     if (vault && vault.toLowerCase() !== title) return label + " · " + vault
     return label
   }
@@ -263,7 +286,6 @@ function itemSubtitle(item) {
   var parts = [item.username, item.email, displayHost(urls.length > 0 ? urls[0] : ""), item.vaultName]
   var seen = {}
   var out = []
-  var title = String(item.title || "").trim().toLowerCase()
   for (var i = 0; i < parts.length; i++) {
     var part = String(parts[i] || "").trim()
     if (part === "") continue
@@ -285,76 +307,396 @@ function passUri(item, field) {
   return "pass://" + shareId + "/" + id + suffix
 }
 
+function foldText(value) {
+  var s = String(value || "").toLowerCase()
+  if (typeof s.normalize === "function")
+    s = s.normalize("NFD").replace(/[\u0300-\u036f]/g, "")
+  return s
+}
+
 function haystackFor(item) {
+  if (!item || typeof item !== "object") return ""
   var parts = [item.title, item.username, item.email, item.vaultName, itemTypeLabel(item.itemType), canonicalItemType(item.itemType)]
   var urls = item.urls || []
   for (var i = 0; i < urls.length; i++) parts.push(urls[i], hostnameToken(urls[i]))
-  return parts.join(" ").toLowerCase()
+  return foldText(parts.join(" "))
+}
+
+var SECOND_LEVEL_TLDS = {
+  "co": true, "com": true, "org": true, "net": true, "gov": true, "gouv": true,
+  "edu": true, "ac": true, "ne": true, "or": true, "go": true, "gr": true,
+  "lg": true, "mil": true, "sch": true, "nhs": true, "gob": true
 }
 
 function hostnameToken(url) {
-  var s = String(url || "").toLowerCase()
-  s = s.replace(/^https?:\/\//, "").replace(/^www\./, "")
+  var s = String(url || "").trim().toLowerCase()
+  s = s.replace(/^[a-z][a-z0-9+.-]*:\/\//i, "").replace(/^[^/@?#]*@/, "").replace(/^www\./, "")
   var cut = s.search(/[/:?#]/)
   if (cut >= 0) s = s.slice(0, cut)
+  if (s === "" || /^\d{1,3}(\.\d{1,3}){3}$/.test(s)) return ""
   var parts = s.split(".")
+  if (parts.length >= 3 && isTwoPartCcTld(parts))
+    return parts[parts.length - 3]
   if (parts.length >= 2) return parts[parts.length - 2]
   return s
 }
 
-// Every whitespace-separated term must match; results are ranked so title hits
-// beat host hits, which beat username/vault hits. Ties keep the input order.
+// Every whitespace-separated term must match; results are ranked so exact title
+// hits beat prefix/word hits, which beat host hits, which beat username/vault
+// hits. Ties keep the input order.
 function searchItems(items, query) {
   var list = items || []
-  var terms = String(query || "").trim().toLowerCase().split(/\s+/).filter(function (t) { return t !== "" })
+  var foldedQuery = foldText(query).trim()
+  var terms = foldedQuery.split(/\s+/).filter(function (t) { return t !== "" })
   if (terms.length === 0) return list.slice()
   var scored = []
   for (var i = 0; i < list.length; i++) {
-    var score = searchScore(list[i], terms)
+    var score = searchScore(list[i], terms, foldedQuery)
     if (score > 0) scored.push({ item: list[i], score: score, index: i })
   }
   scored.sort(function (a, b) { return b.score - a.score || a.index - b.index })
   return scored.map(function (entry) { return entry.item })
 }
 
-function searchScore(item, terms) {
-  var title = String(item.title || "").toLowerCase()
-  var hosts = (item.urls || []).map(hostnameToken).join(" ")
+function searchScore(item, terms, foldedQuery) {
+  if (!item || typeof item !== "object") return 0
+  var title = foldText(item.title).trim()
+  var hosts = foldText((item.urls || []).map(hostnameToken).join(" "))
   var haystack = haystackFor(item)
   var total = 0
   for (var i = 0; i < terms.length; i++) {
     var term = terms[i]
     if (haystack.indexOf(term) < 0) return 0
-    if (title.indexOf(term) === 0) total += 40
-    else if (new RegExp("\\b" + term.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).test(title)) total += 25
+    if (title === term) total += 50
+    else if (title.indexOf(term) === 0) total += 40
+    else if (new RegExp("(?:^|[^a-z0-9])" + escapeRegex(term)).test(title)) total += 25
     else if (title.indexOf(term) >= 0) total += 15
     else if (hosts.indexOf(term) >= 0) total += 10
     else total += 3
   }
+  if (foldedQuery && title === foldedQuery && terms.length > 1) total += 20
   return total
 }
 
-function suggestedItems(items, appId, title, limit) {
-  var hint = (String(appId || "") + " " + String(title || "")).trim().toLowerCase()
-  if (!hint) return []
-  var list = items || []
+var SUGGEST_NOISE_WORDS = {
+  "app": true, "client": true, "desktop": true, "default": true, "window": true,
+  "login": true, "signin": true, "sign": true, "account": true, "auth": true,
+  "com": true, "org": true, "net": true, "io": true, "dev": true, "www": true,
+  "the": true, "and": true, "for": true, "new": true, "tab": true
+}
+
+function escapeRegex(text) {
+  return String(text || "").replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+}
+
+function normalizedAppTokens(appId) {
+  var raw = foldText(appId).trim()
+  if (!raw) return []
+  var parts = raw.split(/[^a-z0-9]+/)
   var out = []
+  var seen = {}
+  for (var i = 0; i < parts.length; i++) {
+    var tok = parts[i].trim()
+    if (tok.length < 3 || SUGGEST_NOISE_WORDS[tok] || seen[tok]) continue
+    seen[tok] = true
+    out.push(tok)
+  }
+  return out
+}
+
+function hasWordMatch(haystack, needle) {
+  var h = foldText(haystack)
+  var n = foldText(needle).trim()
+  if (n.length < 2) return false
+  return new RegExp("(?:^|[^a-z0-9])" + escapeRegex(n) + "(?:$|[^a-z0-9])").test(h)
+}
+
+var GENERIC_HOST_CLASSES = {
+  "electron": true, "python": true, "python3": true, "java": true,
+  "zenity": true, "kdialog": true, "polkit": true, "xdg": true, "portal": true
+}
+
+var SSO_AUTH_CONTEXT_RE = /(?:^|[^a-z0-9])(?:sign[\s-]?in|log[\s-]?in|oauth|sso|authorize|authenticate|authentication|continue with|use your|connex(?:ion)?|se connecter|connecter|identif(?:iant|ier|ication)|account|compte|passkey|2fa|verification|verify)(?:$|[^a-z0-9])/
+
+var SSO_DOMAIN_RULES = [
+  { re: /(?:^|[^a-z0-9])(?:login\.microsoftonline\.com|login\.live\.com|account\.live\.com|account\.microsoft\.com|microsoftonline)(?:$|[^a-z0-9])/, name: "Microsoft" },
+  { re: /(?:^|[^a-z0-9])accounts\.google\.com(?:$|[^a-z0-9])/, name: "Google" },
+  { re: /(?:^|[^a-z0-9])appleid\.apple\.com(?:$|[^a-z0-9])/, name: "Apple" },
+  { re: /(?:^|[^a-z0-9])account\.proton\.me(?:$|[^a-z0-9])/, name: "Proton" },
+  { re: /(?:^|[^a-z0-9])id\.twitch\.tv(?:$|[^a-z0-9])/, name: "Twitch" },
+  { re: /(?:^|[^a-z0-9])auth\.riotgames\.com(?:$|[^a-z0-9])/, name: "Riot" },
+  { re: /(?:^|[^a-z0-9])steamcommunity\.com\/openid(?:$|[^a-z0-9])/, name: "Steam" },
+  { re: /(?:^|[^a-z0-9])[a-z0-9-]+\.okta\.com(?:$|[^a-z0-9])/, name: "Okta" },
+  { re: /(?:^|[^a-z0-9])[a-z0-9-]+\.auth0\.com(?:$|[^a-z0-9])/, name: "Auth0" }
+]
+
+var SSO_PROVIDER_RULES = [
+  { re: /(?:^|[^a-z0-9])epic[\s-]?games(?:$|[^a-z0-9])/, name: "Epic Games" },
+  { re: /(?:^|[^a-z0-9])(?:microsoft|live\.com|outlook|hotmail)(?:$|[^a-z0-9])/, name: "Microsoft" },
+  { re: /(?:^|[^a-z0-9])xbox(?:$|[^a-z0-9])/, name: "Xbox" },
+  { re: /(?:^|[^a-z0-9])google(?:$|[^a-z0-9])/, name: "Google" },
+  { re: /(?:^|[^a-z0-9])apple(?:$|[^a-z0-9])/, name: "Apple" },
+  { re: /(?:^|[^a-z0-9])github(?:$|[^a-z0-9])/, name: "GitHub" },
+  { re: /(?:^|[^a-z0-9])gitlab(?:$|[^a-z0-9])/, name: "GitLab" },
+  { re: /(?:^|[^a-z0-9])discord(?:$|[^a-z0-9])/, name: "Discord" },
+  { re: /(?:^|[^a-z0-9])steam(?:$|[^a-z0-9])/, name: "Steam" },
+  { re: /(?:^|[^a-z0-9])proton(?:$|[^a-z0-9])/, name: "Proton" },
+  { re: /(?:^|[^a-z0-9])okta(?:$|[^a-z0-9])/, name: "Okta" },
+  { re: /(?:^|[^a-z0-9])auth0(?:$|[^a-z0-9])/, name: "Auth0" },
+  { re: /(?:^|[^a-z0-9])twitch(?:$|[^a-z0-9])/, name: "Twitch" },
+  { re: /(?:^|[^a-z0-9])riot(?:\s+games)?(?:$|[^a-z0-9])/, name: "Riot" },
+  { re: /(?:^|[^a-z0-9])cloudflare(?:$|[^a-z0-9])/, name: "Cloudflare" }
+]
+
+var SSO_PROVIDER_HOST_ALIASES = {
+  "microsoft": ["microsoft", "live", "outlook", "hotmail", "microsoftonline", "office"],
+  "apple": ["apple", "icloud"],
+  "epic games": ["epicgames", "epic"],
+  "riot": ["riotgames", "riot"],
+  "proton": ["proton", "protonmail"],
+  "google": ["google", "gmail"],
+  "xbox": ["xbox", "live", "microsoft"]
+}
+
+function detectSsoProvider(targetOrTitle, explicitProvider) {
+  var direct = String(explicitProvider || "").trim()
+  if (direct !== "") return direct
+  var title = ""
+  if (targetOrTitle && typeof targetOrTitle === "object") {
+    var field = String(targetOrTitle.ssoProvider || "").trim()
+    if (field !== "") return field
+    title = String(targetOrTitle.windowTitle || targetOrTitle.title || "").trim()
+  } else {
+    title = String(targetOrTitle || "").trim()
+  }
+  if (title === "") return ""
+  var folded = foldText(title)
+  for (var d = 0; d < SSO_DOMAIN_RULES.length; d++) {
+    if (SSO_DOMAIN_RULES[d].re.test(folded)) return SSO_DOMAIN_RULES[d].name
+  }
+  if (SSO_AUTH_CONTEXT_RE.test(folded)) {
+    for (var p = 0; p < SSO_PROVIDER_RULES.length; p++) {
+      if (SSO_PROVIDER_RULES[p].re.test(folded)) return SSO_PROVIDER_RULES[p].name
+    }
+    if (folded.indexOf("sign in to your account") >= 0 || folded.indexOf("se connecter a votre compte") >= 0)
+      return "Microsoft"
+  }
+  return ""
+}
+
+function dedupeItemList(primary, secondary) {
+  var out = []
+  var seen = {}
+  function pushList(list) {
+    for (var i = 0; i < list.length; i++) {
+      var item = list[i]
+      if (!item) continue
+      var key = itemKey(item)
+      if (key !== "/") {
+        if (seen[key]) continue
+        seen[key] = true
+      } else if (out.indexOf(item) >= 0) {
+        continue
+      }
+      out.push(item)
+    }
+  }
+  pushList(primary || [])
+  pushList(secondary || [])
+  return out
+}
+
+function scoreItemsForTokens(list, tokens, hostAliases, fieldKind) {
+  var fk = String(fieldKind || "").toLowerCase()
+  var wantsTotp = fk === "otp"
+  var wantsEmail = fk === "email"
+  var meaningfulTokens = tokens.filter(function (t) { return t.length >= 3 && !GENERIC_HOST_CLASSES[t] })
+  if (meaningfulTokens.length === 0) return []
+  var appPhrase = meaningfulTokens.length > 1 ? meaningfulTokens.join(" ") : ""
+  var aliasSet = {}
+  for (var a = 0; a < hostAliases.length; a++) aliasSet[hostAliases[a]] = true
+
+  var scored = []
   for (var i = 0; i < list.length; i++) {
     var item = list[i]
-    var titleText = String(item.title || "").toLowerCase()
-    if (titleText && hint.indexOf(titleText) >= 0) {
-      out.push(item)
-      continue
-    }
+    if (!item || typeof item !== "object") continue
+    var type = canonicalItemType(item.itemType)
+    var isEligibleAlias = wantsEmail && type === "alias" && String(item.email || "").trim() !== ""
+    if (type !== "login" && !(wantsTotp && item.hasTotp === true) && !isEligibleAlias) continue
+
+    var score = 0
+    var matchedTokens = 0
+    var itemTitle = foldText(item.title).trim()
     var urls = item.urls || []
-    var matched = false
-    for (var u = 0; u < urls.length && !matched; u++) {
-      var host = hostnameToken(urls[u])
-      if (host && hint.indexOf(host) >= 0) matched = true
+    if (appPhrase && itemTitle === appPhrase) {
+      score = 105
+      matchedTokens = meaningfulTokens.length
     }
-    if (matched) out.push(item)
+    for (var t = 0; t < meaningfulTokens.length; t++) {
+      var tok = meaningfulTokens[t]
+      var tokScore = 0
+      if (itemTitle === tok) tokScore = Math.max(tokScore, 100)
+      else if (itemTitle.length >= 3 && hasWordMatch(itemTitle, tok)) tokScore = Math.max(tokScore, 85)
+      for (var u = 0; u < urls.length; u++) {
+        var hostTok = hostnameToken(urls[u])
+        if (hostTok && hostTok.length >= 3 && hostTok === tok) tokScore = Math.max(tokScore, 95)
+      }
+      if (tokScore > 0) {
+        matchedTokens += 1
+        score = Math.max(score, tokScore)
+      }
+    }
+    if (hostAliases.length > 0 && score < 95) {
+      for (var h = 0; h < urls.length; h++) {
+        var aliasHost = hostnameToken(urls[h])
+        if (aliasHost && aliasSet[aliasHost]) score = Math.max(score, 90)
+      }
+      for (var k = 0; k < hostAliases.length; k++) {
+        var aliasWord = hostAliases[k]
+        if (aliasWord.length >= 4 && hasWordMatch(itemTitle, aliasWord)) score = Math.max(score, 85)
+      }
+    }
+    if (score < 85) continue
+    if (matchedTokens > 1 && score < 105) score += Math.min(15, (matchedTokens - 1) * 5)
+    if (type === "login") score += 3
+    if (wantsTotp && item.hasTotp === true) score += 10
+    scored.push({ item: item, score: score, used: usageTime(item), index: i })
   }
-  var cap = parseInt(limit, 10)
+  scored.sort(function (a, b) { return b.score - a.score || b.used - a.used || a.index - b.index })
+  return scored.map(function (entry) { return entry.item })
+}
+
+// All high-confidence matches for an app (used to know when an app has multiple accounts).
+// Accepts either (items, targetObj, fieldKind?) or legacy (items, appClass, title, fieldKind, ssoProvider?).
+function matchItemsForApp(items, appClassOrTarget, titleOrFieldKind, fieldKind, ssoProvider) {
+  var list = items || []
+  var appClass = ""
+  var title = ""
+  var fk = ""
+  var sso = ""
+  if (appClassOrTarget && typeof appClassOrTarget === "object") {
+    appClass = String(appClassOrTarget.appClass || appClassOrTarget.class || appClassOrTarget.appId || "")
+    title = String(appClassOrTarget.windowTitle || appClassOrTarget.title || "")
+    fk = titleOrFieldKind !== undefined && titleOrFieldKind !== null
+      ? String(titleOrFieldKind)
+      : (appClassOrTarget.field ? String(appClassOrTarget.field.kind || "") : "")
+    sso = detectSsoProvider(appClassOrTarget)
+  } else {
+    appClass = String(appClassOrTarget || "")
+    title = String(titleOrFieldKind || "")
+    fk = String(fieldKind || "")
+    sso = detectSsoProvider(title, ssoProvider)
+  }
+
+  var ssoMatches = []
+  if (sso !== "") {
+    var ssoTokens = normalizedAppTokens(sso)
+    var aliases = SSO_PROVIDER_HOST_ALIASES[foldText(sso)] || []
+    ssoMatches = scoreItemsForTokens(list, ssoTokens, aliases, fk)
+  }
+
+  var appTokens = normalizedAppTokens(appClass)
+  var isGenericHost = appTokens.length === 0 || appTokens.every(function (t) { return !!GENERIC_HOST_CLASSES[t] })
+  var tokens = isGenericHost ? normalizedAppTokens(title) : appTokens
+  var appMatches = tokens.length > 0 ? scoreItemsForTokens(list, tokens, [], fk) : []
+
+  if (ssoMatches.length > 0) return dedupeItemList(ssoMatches, appMatches)
+  return appMatches
+}
+
+// High-confidence single match for the floating autofill pill.
+function matchItemForApp(items, appClassOrTarget, titleOrFieldKind, fieldKind, ssoProvider) {
+  var matches = matchItemsForApp(items, appClassOrTarget, titleOrFieldKind, fieldKind, ssoProvider)
+  return matches.length > 0 ? matches[0] : null
+}
+
+// Accepts either (items, targetObj, limit?) or legacy (items, appId, title, limit?, ssoProvider?).
+function suggestedItems(items, appIdOrTarget, titleOrLimit, limit, ssoProvider) {
+  var appId = ""
+  var title = ""
+  var capArg = limit
+  var sso = ""
+  if (appIdOrTarget && typeof appIdOrTarget === "object") {
+    appId = String(appIdOrTarget.appClass || appIdOrTarget.class || appIdOrTarget.appId || "")
+    title = String(appIdOrTarget.windowTitle || appIdOrTarget.title || "")
+    capArg = titleOrLimit
+    sso = detectSsoProvider(appIdOrTarget)
+  } else {
+    appId = String(appIdOrTarget || "")
+    title = String(titleOrLimit || "")
+    sso = detectSsoProvider(title, ssoProvider)
+  }
+
+  var list = items || []
+  var ssoMatches = []
+  if (sso !== "") {
+    var ssoTokens = normalizedAppTokens(sso)
+    var aliases = SSO_PROVIDER_HOST_ALIASES[foldText(sso)] || []
+    ssoMatches = scoreItemsForTokens(list, ssoTokens, aliases, "")
+  }
+
+  var appTokens = normalizedAppTokens(appId).filter(function (t) { return !GENERIC_HOST_CLASSES[t] })
+  var hint = foldText(appId + " " + title).trim()
+  var appOut = []
+  if (hint) {
+    var appPhrase = appTokens.length > 1 ? appTokens.join(" ") : ""
+    var scored = []
+    for (var i = 0; i < list.length; i++) {
+      var item = list[i]
+      if (!item || typeof item !== "object") continue
+      var score = 0
+      var matchedTokens = 0
+      var titleText = foldText(item.title).trim()
+      var urls = item.urls || []
+
+      if (appPhrase && titleText === appPhrase) {
+        score = 105
+        matchedTokens = appTokens.length
+      }
+
+      // Exact app token vs URL host or item title (highest confidence).
+      for (var t = 0; t < appTokens.length; t++) {
+        var tok = appTokens[t]
+        var tokScore = 0
+        if (titleText === tok) tokScore = Math.max(tokScore, 100)
+        else if (titleText.length >= 3 && hasWordMatch(titleText, tok)) tokScore = Math.max(tokScore, 85)
+        for (var u = 0; u < urls.length; u++) {
+          var hostTok = hostnameToken(urls[u])
+          if (hostTok && hostTok.length >= 3 && hostTok === tok) tokScore = Math.max(tokScore, 95)
+        }
+        if (tokScore > 0) {
+          matchedTokens += 1
+          score = Math.max(score, tokScore)
+        }
+      }
+      if (matchedTokens > 1 && score < 105) score += Math.min(15, (matchedTokens - 1) * 5)
+
+      // Whole-word match of item title in window title/appId (ignore <3-char titles to avoid accidental hits).
+      if (titleText.length >= 3 && !SUGGEST_NOISE_WORDS[titleText] && !GENERIC_HOST_CLASSES[titleText] && hasWordMatch(hint, titleText)) {
+        score = Math.max(score, 75)
+      }
+
+      // Whole-word match of item URL host token in window title/appId.
+      for (var v = 0; v < urls.length; v++) {
+        var h = hostnameToken(urls[v])
+        if (h && h.length >= 3 && !SUGGEST_NOISE_WORDS[h] && !GENERIC_HOST_CLASSES[h] && hasWordMatch(hint, h)) {
+          score = Math.max(score, 70)
+        }
+      }
+
+      if (score > 0) {
+        // Slight preference for logins over notes/other types when suggesting for an app.
+        if (canonicalItemType(item.itemType) === "login") score += 5
+        scored.push({ item: item, score: score, used: usageTime(item), index: i })
+      }
+    }
+
+    scored.sort(function (a, b) { return b.score - a.score || b.used - a.used || a.index - b.index })
+    appOut = scored.map(function (entry) { return entry.item })
+  }
+
+  var out = ssoMatches.length > 0 ? dedupeItemList(ssoMatches, appOut) : appOut
+  var cap = parseInt(capArg, 10)
   if (!isFinite(cap) || cap < 0) return out
   return out.slice(0, cap)
 }
@@ -516,7 +858,8 @@ function emptyFetchResult(status, message, warning) {
 
 function parseFetchResult(raw) {
   var parsed = parseJson(raw)
-  if (!parsed || typeof parsed !== "object") return emptyFetchResult("error", "Could not load Proton Pass")
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed))
+    return emptyFetchResult("error", "Could not load Proton Pass")
   if (parsed.ok === false) {
     var status = String(parsed.status || classifyError(parsed.stderr || parsed.message || "", parsed.exitCode))
     return emptyFetchResult(status, parsed.message || parsed.stderr || "", parseFetchWarning(parsed.warning))
@@ -908,9 +1251,9 @@ function parseCache(raw) {
     if (item) items.push(item)
   }
   var fetchedAt = Number(parsed.fetchedAt || 0)
-  if (!isFinite(fetchedAt)) fetchedAt = 0
+  if (!isFinite(fetchedAt) || fetchedAt < 0) fetchedAt = 0
   var refreshingAt = Number(parsed.refreshingAt || 0)
-  if (!isFinite(refreshingAt)) refreshingAt = 0
+  if (!isFinite(refreshingAt) || refreshingAt < 0) refreshingAt = 0
   return {
     ok: fetchedAt > 0 || items.length > 0,
     email: stringField(parsed, ["email"]),
@@ -1146,18 +1489,22 @@ function totpShareIds(items) {
 
 function parseTotpFeedLine(line) {
   var parsed = parseJson(line)
-  if (!parsed || typeof parsed !== "object") return null
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null
   if (parsed.ok !== true) return { ok: false, status: String(parsed.status || "error"), codes: {} }
   var codes = {}
-  var raw = parsed.codes && typeof parsed.codes === "object" ? parsed.codes : {}
+  var raw = parsed.codes && typeof parsed.codes === "object" && !Array.isArray(parsed.codes) ? parsed.codes : {}
   var keys = Object.keys(raw)
   for (var i = 0; i < keys.length; i++) {
     var entry = raw[keys[i]]
-    if (!entry || !/^\d{6,8}$/.test(String(entry.code || ""))) continue
+    if (!entry || typeof entry !== "object" || !/^\d{6,8}$/.test(String(entry.code || ""))) continue
+    var period = Number(entry.period)
+    if (!isFinite(period) || period <= 0 || period > 300) period = 30
+    var expires = Number(entry.expires)
+    if (!isFinite(expires) || expires <= 0) expires = 0
     codes[keys[i]] = {
       code: String(entry.code),
-      period: Number(entry.period) || 30,
-      expires: Number(entry.expires) || 0
+      period: period,
+      expires: expires
     }
   }
   return { ok: true, status: "ready", codes: codes }
@@ -1274,5 +1621,298 @@ function primaryUrl(item) {
     if (url !== "") return url
   }
   return ""
+}
+
+// One quiet secondary value for list rows so titles stay scannable.
+function itemBriefSubtitle(item, multiVault) {
+  if (!item) return ""
+  var type = canonicalItemType(item.itemType)
+  var title = String(item.title || "").trim().toLowerCase()
+  if (type && type !== "login") {
+    if (type === "alias") {
+      var aliasAddr = String(item.email || "").trim()
+      if (aliasAddr !== "" && aliasAddr.toLowerCase() !== title) return aliasAddr
+    }
+    var label = itemTypeLabel(type)
+    var vault = multiVault ? String(item.vaultName || "").trim() : ""
+    if (vault && vault.toLowerCase() !== title) return label + " · " + vault
+    return label
+  }
+  var urls = item.urls || []
+  var candidates = [item.username, item.email, displayHost(urls.length > 0 ? urls[0] : "")]
+  for (var i = 0; i < candidates.length; i++) {
+    var value = String(candidates[i] || "").trim()
+    if (value !== "" && value.toLowerCase() !== title) return value
+  }
+  return multiVault ? String(item.vaultName || "").trim() : ""
+}
+
+// ── System-wide autofill context ─────────────────────────────────────────────
+
+var BROWSER_CLASS_PATTERNS = [
+  /^brave(-origin|-browser)?$/i,
+  /^chromium(-browser)?$/i,
+  /^google-chrome(-beta|-unstable|-canary)?$/i,
+  /^firefox(-esr|-developer-edition|-nightly)?$/i,
+  /^librewolf$/i,
+  /^zen(-browser|-alpha|-twilight)?$/i,
+  /^vivaldi(-stable|-snapshot)?$/i,
+  /^microsoft-edge(-beta|-dev|-canary)?$/i,
+  /^helium(-browser)?$/i,
+  /^opera$/i,
+  /^floorp$/i,
+  /^waterfox$/i,
+  /^epiphany$/i,
+  /^org\.gnome\.epiphany$/i,
+  /^qutebrowser$/i,
+  /^tor[- ]?browser$/i,
+  /^mullvad[- ]?browser$/i,
+  /^ungoogled-chromium$/i,
+  /^thorium(-browser)?$/i,
+  /^(chrome|brave|chromium|vivaldi|msedge|helium)-.*-default$/i
+]
+
+function normalizeTag(tag) {
+  return String(tag || "").trim().toLowerCase().replace(/\*$/, "")
+}
+
+function parseExcludedApps(raw) {
+  return String(raw || "")
+    .split(/[,\n]+/)
+    .map(function (entry) { return entry.trim().toLowerCase() })
+    .filter(function (entry) { return entry !== "" })
+}
+
+function isBrowserWindow(win, extraExcluded) {
+  if (!win || typeof win !== "object") return false
+  var tags = Array.isArray(win.tags) ? win.tags : []
+  for (var i = 0; i < tags.length; i++) {
+    var t = normalizeTag(tags[i])
+    if (t === "chromium-based-browser" || t === "firefox-based-browser") return true
+  }
+  var classes = [
+    String(win.appClass || win.class || "").trim(),
+    String(win.initialClass || "").trim()
+  ].filter(function (c) { return c !== "" })
+  var extras = Array.isArray(extraExcluded) ? extraExcluded : parseExcludedApps(extraExcluded)
+  for (var j = 0; j < classes.length; j++) {
+    var cls = classes[j]
+    var lower = cls.toLowerCase()
+    if (extras.indexOf(lower) >= 0) return true
+    for (var k = 0; k < BROWSER_CLASS_PATTERNS.length; k++) {
+      if (BROWSER_CLASS_PATTERNS[k].test(cls)) return true
+    }
+  }
+  return false
+}
+
+function isTerminalWindow(win) {
+  if (!win || typeof win !== "object") return false
+  var tags = Array.isArray(win.tags) ? win.tags : []
+  for (var i = 0; i < tags.length; i++) {
+    if (normalizeTag(tags[i]) === "terminal") return true
+  }
+  var cls = String(win.appClass || win.class || "").trim().toLowerCase()
+  return /^(alacritty|ghostty|com\.mitchellh\.ghostty|kitty|foot|footclient|wezterm|org\.wezfurlong\.wezterm|org\.omarchy\.agent|org\.omarchy\.terminal|konsole|gnome-terminal|tilix|terminator|urxvt|xterm|st)$/.test(cls)
+}
+
+var REVERSE_DNS_GENERIC_SEGMENTS = {
+  "client": true, "desktop": true, "app": true, "default": true, "window": true,
+  "bin": true, "gui": true, "com": true, "org": true, "io": true, "net": true,
+  "dev": true, "me": true, "fr": true, "uk": true, "de": true, "eu": true,
+  "im": true, "md": true
+}
+
+function reverseDnsAppSegment(cls) {
+  var raw = String(cls || "").trim()
+  if (raw === "") return ""
+  if (raw.indexOf(".") < 0) return raw
+  var parts = raw.split(".").filter(function (p) { return p.trim() !== "" })
+  if (parts.length === 0) return ""
+  for (var i = parts.length - 1; i >= 0; i--) {
+    var lower = parts[i].trim().toLowerCase()
+    if (!REVERSE_DNS_GENERIC_SEGMENTS[lower]) return parts[i].trim()
+  }
+  return parts[parts.length - 1].trim()
+}
+
+function targetAppLabel(win) {
+  if (!win || typeof win !== "object") return ""
+  var sso = detectSsoProvider(win)
+  if (sso !== "") return sso
+  if (isTerminalWindow(win)) return "Terminal"
+  var cls = String(win.appClass || win.class || win.initialClass || "").trim()
+  if (cls !== "") {
+    var name = reverseDnsAppSegment(cls).replace(/[-_]+/g, " ").trim()
+    if (name !== "") return name.charAt(0).toUpperCase() + name.slice(1)
+  }
+  var title = String(win.title || "").trim()
+  return title.length > 28 ? title.slice(0, 27) + "…" : title
+}
+
+function fieldKindLabel(kind) {
+  var k = String(kind || "").toLowerCase()
+  if (k === "password") return "Password field"
+  if (k === "email") return "Email field"
+  if (k === "login-text") return "Login"
+  if (k === "otp") return "2FA field"
+  if (k === "terminal") return "Terminal"
+  if (k === "text") return "Text field"
+  return ""
+}
+
+// Pick the primary Enter action for an item given the active target context.
+// Returns { mode: "password"|"login"|"totp"|"username"|"email"|"field"|"open", label: string, field?: string }.
+function primaryAutofillAction(item, target) {
+  if (!item) return { mode: "open", label: "open" }
+  var type = canonicalItemType(item.itemType)
+  var hasPassword = primaryCopyField(item) !== ""
+  var hasEmail = String(item.email || "").trim() !== ""
+  var hasUser = String(item.username || item.email || "").trim() !== ""
+  var fieldKind = target && target.field ? String(target.field.kind || "") : ""
+  var isTerm = !!(target && target.isTerminal)
+
+  if (type === "alias" && hasEmail)
+    return { mode: "email", label: "fill alias" }
+  if (type === "credit-card")
+    return { mode: "field", field: "number", label: "fill card" }
+  if (type === "wifi")
+    return { mode: "field", field: "password", label: "fill Wi-Fi" }
+  if (type === "ssh-key")
+    return { mode: "field", field: "public_key", label: "fill key" }
+  if (type === "note")
+    return { mode: "field", field: "note", label: "fill note" }
+  if (type === "identity")
+    return { mode: "field", field: "email", label: "fill email" }
+  if (fieldKind === "otp" && item.hasTotp === true)
+    return { mode: "totp", label: "fill 2FA" }
+  if ((fieldKind === "email" || fieldKind === "login-text") && hasUser)
+    return hasPassword && !isTerm
+      ? { mode: "login", label: "fill login" }
+      : { mode: "email", label: "fill email" }
+  if (hasPassword)
+    return { mode: "password", label: "fill" }
+  if (item.hasTotp === true)
+    return { mode: "totp", label: "fill 2FA" }
+  if (hasUser)
+    return { mode: "username", label: "fill user" }
+  return { mode: "open", label: "open" }
+}
+
+// Read this plugin's bar entry settings from ~/.config/omarchy/shell.json.
+function pluginSettingsFromShellConfig(raw) {
+  var cfg = parseJson(raw)
+  if (!cfg || !cfg.bar || !cfg.bar.layout) return {}
+  var sections = ["left", "centerBegin", "center", "centerEnd", "tray", "right"]
+  for (var s = 0; s < sections.length; s++) {
+    var entries = cfg.bar.layout[sections[s]]
+    if (!Array.isArray(entries)) continue
+    for (var i = 0; i < entries.length; i++) {
+      var entry = entries[i]
+      if (entry && (entry.id === "io.github.cempack.proton-pass" || entry.id === "elliot.proton-pass"))
+        return entry
+    }
+  }
+  return {}
+}
+
+// ── Hide-my-email aliases & Quick Actions ────────────────────────────────────
+
+function aliasPrefixFor(hint) {
+  var raw = String(hint || "").trim().toLowerCase()
+  // Prefer the app-identifying segment of reverse-DNS classes (e.g. com.stremio.Stremio -> stremio, com.spotify.Client -> spotify).
+  if (/^[a-z0-9_-]+(\.[a-z0-9_-]+)+$/.test(raw)) {
+    raw = reverseDnsAppSegment(raw).toLowerCase()
+  }
+  var clean = foldText(raw)
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 28)
+    .replace(/-+$/g, "")
+  if (clean.length < 2) return "omarchy"
+  return clean
+}
+
+function buildCreateAliasArgs(prefix, shareId) {
+  var safePrefix = aliasPrefixFor(prefix)
+  var args = ["item", "alias", "create", "--prefix", safePrefix]
+  var sid = String(shareId || "").trim()
+  if (sid !== "") args.push("--share-id=" + sid)
+  args.push("--output", "json")
+  return args
+}
+
+function parseCreatedAlias(raw) {
+  var parsed = parseJson(raw)
+  if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+    if (parsed.ok === false) return ""
+    var inner = parsed.item && typeof parsed.item === "object" ? parsed.item
+      : (parsed.alias && typeof parsed.alias === "object" ? parsed.alias
+        : (parsed.data && typeof parsed.data === "object" ? parsed.data : parsed))
+    var innerContent = inner.content && typeof inner.content === "object" ? inner.content : null
+    var tagged = innerContent ? taggedContent(innerContent).payload : null
+    var addr = stringField(inner, ["alias_email", "aliasEmail", "email"])
+      || stringField(tagged, ["alias_email", "aliasEmail", "email"])
+      || stringField(innerContent, ["alias_email", "aliasEmail", "email"])
+      || stringField(parsed, ["alias_email", "aliasEmail", "email"])
+    var trimmed = addr.trim()
+    if (/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmed)) return trimmed
+    return ""
+  }
+  var text = cleanCliText(raw)
+  var match = text.match(/\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/)
+  return match ? match[0] : ""
+}
+
+function quickActionsFor(accountEmail, canAutofill, query, fieldKind) {
+  var email = String(accountEmail || "").trim()
+  var verb = canAutofill ? "fill" : "copy"
+  var fk = String(fieldKind || "").toLowerCase()
+  var all = []
+  if (email !== "") {
+    all.push({
+      id: "action:my-email",
+      action: "my-email",
+      title: "My email",
+      subtitle: email,
+      glyph: "󰇮",
+      hint: "↵ " + verb,
+      keywords: foldText("my email mail address mon adresse courriel " + email)
+    })
+  }
+  all.push({
+    id: "action:new-alias",
+    action: "new-alias",
+    title: "New hide-my-email alias",
+    subtitle: "Create in Proton Pass & " + verb,
+    glyph: "󰗹",
+    hint: "↵ create",
+    keywords: foldText("new alias hide my email disposable mask anonym creer masquer adresse courriel")
+  })
+  all.push({
+    id: "action:gen-password",
+    action: "gen-password",
+    title: "Generate password",
+    subtitle: "20-character strong random",
+    glyph: "󰟵",
+    hint: "↵ " + verb,
+    keywords: foldText("generate password random mot de passe strong generer aleatoire")
+  })
+
+  var q = foldText(query).trim()
+  if (q === "") {
+    // Keep default list calm: put Email/Alias first on email fields, Generate on password fields, none on 2FA fields.
+    if (fk === "otp") return []
+    if (fk === "email") return all.filter(function (a) { return a.action !== "gen-password" })
+    if (fk === "password") return all.filter(function (a) { return a.action === "gen-password" })
+    return all
+  }
+  var terms = q.split(/\s+/).filter(function (t) { return t !== "" })
+  return all.filter(function (a) {
+    for (var i = 0; i < terms.length; i++) {
+      if (a.keywords.indexOf(terms[i]) < 0) return false
+    }
+    return true
+  })
 }
 

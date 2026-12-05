@@ -2,10 +2,9 @@ import QtQuick
 import QtQuick.Layouts
 import qs.Commons
 import qs.Ui
-import "Model.js" as Model
 
-// Title row: back button on sub-pages, title + account, busy state and actions.
-Item {
+// Title row: back button on sub-pages, title, quiet status and core actions.
+ColumnLayout {
   id: root
 
   property var panel: null
@@ -18,18 +17,22 @@ Item {
     if (panel.page === "create") return "New login"
     return panel.selectedItem ? String(panel.selectedItem.title || "Item") : "Item"
   }
-  readonly property string busyText: pass.signingIn ? "Waiting for browser…"
-    : pass.creating ? "Saving…"
-    : pass.refreshing && pass.items.length > 0 ? "Syncing…"
-    : ""
+  readonly property string subtitle: {
+    if (pass.signingIn) return "Waiting for browser…"
+    if (pass.creating) return "Saving…"
+    if (pass.refreshing && pass.items.length > 0) return "Syncing…"
+    if (!subPage && panel.canAutofill && panel.targetLabel !== "")
+      return "Ready for " + panel.targetLabel
+    if (!subPage && pass.email !== "") return pass.email
+    return ""
+  }
 
-  implicitHeight: row.implicitHeight
+  spacing: Style.spacing.lg
 
   RowLayout {
     id: row
-    anchors.left: parent.left
-    anchors.right: parent.right
-    spacing: Style.space(6)
+    Layout.fillWidth: true
+    spacing: Style.spacing.md
 
     PanelActionButton {
       visible: root.subPage
@@ -42,14 +45,14 @@ Item {
 
     PassIcon {
       visible: !root.subPage
-      iconSize: Style.font.icon + 6
-      color: panel.accent
+      iconSize: Style.font.icon + 2
+      color: panel.foreground
       Layout.alignment: Qt.AlignVCenter
     }
 
     ColumnLayout {
       Layout.fillWidth: true
-      spacing: 0
+      spacing: Style.space(1)
 
       Text {
         Layout.fillWidth: true
@@ -65,8 +68,7 @@ Item {
       Text {
         Layout.fillWidth: true
         visible: text !== ""
-        text: root.busyText !== "" ? root.busyText
-          : (!root.subPage && pass.email !== "" ? pass.email : "")
+        text: root.subtitle
         textFormat: Text.PlainText
         color: panel.dim
         font.family: panel.fontFamily
@@ -104,24 +106,19 @@ Item {
       onClicked: panel.refresh()
 
       RotationAnimator on rotation {
-        running: pass.refreshing
+        running: pass.refreshing && Style.duration(900) > 0
         loops: Animation.Infinite
         from: 0
         to: 360
-        duration: 900
+        duration: Style.duration(900)
         onStopped: syncButton.rotation = 0
       }
     }
+  }
 
-    PanelActionButton {
-      iconText: "󰏌"
-      tooltipText: "Open Proton Pass"
-      foreground: panel.foreground
-      fontFamily: panel.fontFamily
-      onClicked: {
-        pass.launchApp()
-        panel.close()
-      }
-    }
+  PanelSeparator {
+    Layout.fillWidth: true
+    foreground: panel.foreground
+    strength: 0.10
   }
 }

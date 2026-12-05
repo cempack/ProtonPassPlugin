@@ -29,6 +29,9 @@ Item {
   property int _exitedGeneration: -1
   property string _stdin: ""
   property string _stdout: ""
+  property string _stderr: ""
+
+  Component.onDestruction: stop()
 
   function run(command, stdinText) {
     stop()
@@ -36,7 +39,15 @@ Item {
     _runGeneration = _generation
     _stdin = String(stdinText || "")
     _stdout = ""
+    _stderr = ""
     _active = true
+    if (!Array.isArray(command) || command.length === 0) {
+      var gen = _generation
+      Qt.callLater(function() {
+        job._complete(gen, { ok: false, kind: "launch", exitCode: -1, stdout: "", stderr: "" })
+      })
+      return
+    }
     proc.stdinEnabled = _stdin !== "" || holdStdin
     proc.command = command
     proc.running = true
@@ -59,6 +70,7 @@ Item {
     _active = false
     _stdin = ""
     _stdout = ""
+    _stderr = ""
     proc.stdinEnabled = false
   }
 
@@ -73,11 +85,17 @@ Item {
     if (room > 0) _stdout += String(chunk || "").slice(0, room)
   }
 
+  function _appendStderr(chunk) {
+    var room = Math.max(0, maxOutput - _stderr.length)
+    if (room > 0) _stderr += String(chunk || "").slice(0, room)
+  }
+
   Timer {
     id: watchdog
-    interval: job.timeoutMs
+    interval: Math.max(1, job.timeoutMs)
     repeat: false
     onTriggered: {
+      if (!job._active) return
       var gen = job._generation
       if (proc.running) {
         proc.signal(9)
@@ -97,19 +115,30 @@ Item {
     stdout: SplitParser {
       splitMarker: job.streamLines ? "\n" : ""
       onRead: function(data) {
+        if (!job._active || job._runGeneration !== job._generation) return
         if (job.streamLines) job.line(String(data))
         else job._append(data)
       }
     }
-    stderr: StdioCollector { id: errors; waitForEnd: true }
+    stderr: SplitParser {
+      splitMarker: ""
+      onRead: function(data) {
+        if (!job._active || job._runGeneration !== job._generation) return
+        job._appendStderr(data)
+      }
+    }
 
     onStarted: {
+      if (!job._active) {
+        if (!job.holdStdin) stdinEnabled = false
+        return
+      }
       if (job._stdin !== "") write(job._stdin)
       job._stdin = ""
       if (!job.holdStdin) stdinEnabled = false
     }
     onRunningChanged: {
-      if (running) return
+      if (running || !job._active) return
       var gen = job._generation
       // A process that never started exits without `exited`; report it once the
       // event loop settles so a normal exit gets the chance to land first.
@@ -119,12 +148,13 @@ Item {
       })
     }
     onExited: function(exitCode) {
+      if (!job._active) return
       var gen = job._generation
       job._exitedGeneration = gen
       Qt.callLater(function() {
-        if (gen !== job._generation) return
+        if (gen !== job._generation || !job._active) return
         var stdout = job._stdout
-        var stderr = String(errors.text || "")
+        var stderr = job._stderr
         var ok = exitCode === 0
         var kind = ok ? "ok"
           : (exitCode === 124 || exitCode === 137) ? "timeout"

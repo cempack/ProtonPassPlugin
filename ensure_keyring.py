@@ -50,6 +50,7 @@ def ensure_collection() -> str:
         raise SystemExit("Omarchy keyring is locked")
     svc.set_alias_sync("default", omarchy, None)
     pointer = keyring_store.default_pointer_path()
+    pointer.parent.mkdir(mode=0o700, exist_ok=True)
     pointer.write_text("Default_keyring\n")
     pointer.chmod(0o644)
     extra = ""

@@ -1,5 +1,6 @@
 import QtQuick
 import qs.Commons
+import qs.Commons as Commons
 
 // Countdown ring for a 2FA code: full at the start of a window, empty at expiry.
 Canvas {
@@ -7,8 +8,8 @@ Canvas {
 
   property real fraction: 1
   property int remaining: 0
-  property color foreground: Color.foreground
-  property color urgent: Color.urgent
+  property color foreground: Commons.Color.foreground
+  property color urgent: Commons.Color.urgent
   property int size: Style.space(16)
   property real lineWidth: Math.max(2, Math.round(size / 7))
 
@@ -20,12 +21,15 @@ Canvas {
 
   onFractionChanged: requestPaint()
   on_ColorChanged: requestPaint()
+  onForegroundChanged: requestPaint()
   onWidthChanged: requestPaint()
+  onHeightChanged: requestPaint()
 
   onPaint: {
     var ctx = getContext("2d")
     ctx.reset()
     var r = (Math.min(width, height) - lineWidth) / 2
+    if (r <= 0) return
     var cx = width / 2
     var cy = height / 2
     ctx.lineWidth = lineWidth

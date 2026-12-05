@@ -93,9 +93,24 @@ Item {
           panel.moveCursor(-8)
         } else if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter) {
           panel.commitQuery()
-          if (ctrl) panel.copyCode()
-          else if (shift) panel.copy(panel.cursorItem, "username")
-          else panel.activate()
+          if (ctrl) {
+            if (panel.canAutofill) panel.fillCode()
+            else panel.copyCode()
+          } else if (shift) {
+            if (panel.canAutofill) panel.fill(panel.cursorItem, panel.targetIsTerminal ? "username" : "login")
+            else panel.copy(panel.cursorItem, "username")
+          } else {
+            panel.activate()
+          }
+        } else if (ctrl && !shift && event.key === Qt.Key_U && search.text !== "") {
+          panel.setQuery("")
+          search.text = ""
+        } else if (ctrl && event.key === Qt.Key_E) {
+          panel.fillMyEmail()
+        } else if (ctrl && event.key === Qt.Key_A && search.selectedText === "" && search.text === "") {
+          panel.createAndUseAlias()
+        } else if (ctrl && event.key === Qt.Key_C && search.selectedText === "" && panel.cursorItem) {
+          panel.copy(panel.cursorItem, "password")
         } else if (ctrl && event.key === Qt.Key_O) {
           panel.openWebsite()
         } else if (ctrl && event.key === Qt.Key_Right) {
@@ -113,6 +128,7 @@ Item {
 
     FilterBar {
       Layout.fillWidth: true
+      visible: !panel.searching && pass.items.length > 0 && (panel.chips.length > 1 || panel.vaults.length > 1)
       panel: root.panel
       pass: root.pass
     }
@@ -131,6 +147,12 @@ Item {
       onContentYChanged: totpScan.restart()
       onHeightChanged: totpScan.restart()
 
+      WheelHandler {
+        acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
+        target: null
+        onWheel: function(event) { Util.wheelScroll(list, event, Style.space(44) * 3) }
+      }
+
       delegate: Loader {
         id: rowLoader
         required property var modelData
@@ -141,29 +163,16 @@ Item {
         Component {
           id: headerRow
           Item {
-            implicitHeight: label.implicitHeight + Style.space(rowLoader.index === 0 ? 4 : 12)
-            Row {
+            implicitHeight: label.implicitHeight + Style.space(rowLoader.index === 0 ? 4 : 14)
+            PanelSectionHeader {
               id: label
               anchors.left: parent.left
               anchors.leftMargin: Style.space(4)
               anchors.bottom: parent.bottom
               anchors.bottomMargin: Style.space(3)
-              spacing: Style.space(6)
-              Text {
-                text: String(rowLoader.modelData.title || "").toUpperCase()
-                color: panel.dim
-                font.family: panel.fontFamily
-                font.pixelSize: Style.font.caption
-                font.bold: true
-                font.letterSpacing: 1
-              }
-              Text {
-                text: String(rowLoader.modelData.count || "")
-                color: panel.dim
-                opacity: 0.7
-                font.family: panel.fontFamily
-                font.pixelSize: Style.font.caption
-              }
+              text: String(rowLoader.modelData.title || "")
+              foreground: panel.foreground
+              fontFamily: panel.fontFamily
             }
           }
         }
@@ -173,16 +182,19 @@ Item {
           ItemRow {
             readonly property int cursorIndex: rowLoader.modelData.cursor
             item: rowLoader.modelData.item
+            active: panel.opened
+            multiVault: panel.vaults.length > 1
             hasCursor: panel.cursor === cursorIndex
             code: item && item.hasTotp ? Model.liveCode(pass.liveCodes, item, pass.now) : null
-            hint: Model.primaryCopyField(item) ? "↵ copy" : "↵ open"
+            hint: panel.rowHint(item)
             foreground: panel.foreground
             dim: panel.dim
             urgent: panel.urgent
+            accent: panel.accent
             fontFamily: panel.fontFamily
             onHovered: panel.cursor = cursorIndex
             onActivated: panel.openDetail(item)
-            onCodeClicked: panel.copyCode(item)
+            onCodeClicked: panel.canAutofill ? panel.fillCode(item) : panel.copyCode(item)
           }
         }
       }
@@ -197,6 +209,7 @@ Item {
         Text {
           anchors.horizontalCenter: parent.horizontalCenter
           text: panel.searching ? "󰍉" : Model.filterGlyph(panel.filter)
+          textFormat: Text.PlainText
           color: panel.dim
           font.family: panel.fontFamily
           font.pixelSize: Style.font.display
@@ -207,6 +220,7 @@ Item {
           wrapMode: Text.WordWrap
           text: panel.searching ? "Nothing matches “" + panel.debouncedQuery.trim() + "”"
             : pass.items.length === 0 ? "Your vaults are empty" : "No items here"
+          textFormat: Text.PlainText
           color: panel.foreground
           font.family: panel.fontFamily
           font.pixelSize: Style.font.body
@@ -217,6 +231,7 @@ Item {
           wrapMode: Text.WordWrap
           visible: panel.searching || panel.filter !== "all"
           text: panel.filter !== "all" ? "Ctrl+← / Ctrl+→ to change the filter" : "Ctrl+N saves a new login"
+          textFormat: Text.PlainText
           color: panel.dim
           font.family: panel.fontFamily
           font.pixelSize: Style.font.caption

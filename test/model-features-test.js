@@ -116,4 +116,157 @@ assert.strictEqual(fetched.items[0].username, "u")
 assert.strictEqual(Model.fieldLabel("password"), "Password")
 assert.strictEqual(Model.fieldLabel("api_key"), "Api_key")
 
+// Brief single-line list subtitles.
+assert.strictEqual(Model.itemBriefSubtitle({ title: "GitHub", itemType: "login", username: "octo", email: "o@e.co", urls: ["https://github.com"], vaultName: "Personal" }, false), "octo")
+assert.strictEqual(Model.itemBriefSubtitle({ title: "GitHub", itemType: "login", username: "", email: "o@e.co", urls: ["https://github.com"], vaultName: "Personal" }, false), "o@e.co")
+assert.strictEqual(Model.itemBriefSubtitle({ title: "Work VPN", itemType: "login", username: "", email: "", urls: ["https://vpn.corp.io"], vaultName: "Work" }, true), "vpn.corp.io")
+assert.strictEqual(Model.itemBriefSubtitle({ title: "SSH", itemType: "ssh-key", vaultName: "Work" }, true), "SSH key · Work")
+
+// Browser exclusion and autofill action selection.
+assert.strictEqual(Model.isBrowserWindow({ appClass: "brave-origin", tags: ["chromium-based-browser*"] }), true)
+assert.strictEqual(Model.isBrowserWindow({ appClass: "brave-x.com__-Default", tags: [] }), true)
+assert.strictEqual(Model.isBrowserWindow({ appClass: "firefox", tags: [] }), true)
+assert.strictEqual(Model.isBrowserWindow({ appClass: "antigravity", tags: ["omarchy-titlebar*"] }), false)
+assert.strictEqual(Model.isBrowserWindow({ appClass: "signal", tags: [] }, "signal, slack"), true)
+assert.strictEqual(Model.isTerminalWindow({ appClass: "org.omarchy.agent", tags: ["terminal*"] }), true)
+assert.strictEqual(Model.targetAppLabel({ appClass: "org.omarchy.agent", tags: ["terminal*"] }), "Terminal")
+assert.strictEqual(Model.targetAppLabel({ appClass: "antigravity", tags: [] }), "Antigravity")
+assert.deepStrictEqual(Model.primaryAutofillAction(items[0], { isTerminal: false, field: { kind: "password" } }), { mode: "password", label: "fill" })
+assert.deepStrictEqual(Model.primaryAutofillAction(items[0], { isTerminal: false, field: { kind: "email" } }), { mode: "login", label: "fill login" })
+assert.deepStrictEqual(Model.primaryAutofillAction(items[0], { isTerminal: false, field: { kind: "login-text" } }), { mode: "login", label: "fill login" })
+assert.deepStrictEqual(Model.primaryAutofillAction(items[0], { isTerminal: true, field: { kind: "email" } }), { mode: "email", label: "fill email" })
+assert.deepStrictEqual(Model.primaryAutofillAction(items[0], { isTerminal: false, field: { kind: "otp" } }), { mode: "totp", label: "fill 2FA" })
+
+// Regression tests for accurate matching (no .co.uk -> "co" or "Arc" inside "Omarchy").
+assert.strictEqual(Model.hostnameToken("https://www.amazon.co.uk/ap/signin"), "amazon")
+assert.strictEqual(Model.hostnameToken("https://accounts.google.com.au"), "google")
+assert.strictEqual(Model.hostnameToken("https://app.stremio.com"), "stremio")
+
+const noisyVault = [
+  { id: "a", shareId: "p", title: "Arc", itemType: "login", urls: ["https://arc.net"], username: "elliot" },
+  { id: "b", shareId: "p", title: "amazon.co.uk (elliot)", itemType: "login", urls: ["https://amazon.co.uk"], username: "elliot" },
+  { id: "c", shareId: "p", title: "Stremio", itemType: "login", urls: ["https://stremio.com"], username: "elliot@ex.com" }
+]
+assert.deepStrictEqual(Model.suggestedItems(noisyVault, "antigravity", "Omarchy Proton Pass Extension", 4), [], "Arc must not match Omarchy")
+assert.strictEqual(Model.matchItemForApp(noisyVault, "antigravity", "Omarchy Proton Pass Extension", "password"), null)
+assert.strictEqual(Model.matchItemForApp(noisyVault, "stremio", "Continue Watching — Stremio", "password").id, "c", "Stremio matches Stremio, never amazon.co.uk")
+assert.strictEqual(Model.matchItemForApp(noisyVault.slice(0, 2), "stremio", "Continue Watching — Stremio", "password"), null, "Stremio without a Stremio login returns null")
+
+// Alias normalization, prefix sanitization, parsing and quick actions.
+const aliasItem = Model.normalizeItem({ id: "al1", share_id: "p", title: "Newsletter", item_type: "alias", alias_email: "news.xyz@passmail.net" }, "Personal")
+assert.strictEqual(aliasItem.email, "news.xyz@passmail.net")
+assert.strictEqual(Model.itemBriefSubtitle(aliasItem, false), "news.xyz@passmail.net")
+assert.deepStrictEqual(Model.primaryAutofillAction(aliasItem, { isTerminal: false, field: { kind: "email" } }), { mode: "email", label: "fill alias" })
+assert.strictEqual(Model.aliasPrefixFor("com.stremio.Stremio"), "stremio")
+assert.strictEqual(Model.aliasPrefixFor("Café & Co!"), "cafe-co")
+assert.strictEqual(Model.aliasPrefixFor("!!!"), "omarchy")
+assert.deepStrictEqual(Model.buildCreateAliasArgs("Discord", "s1"), ["item", "alias", "create", "--prefix", "discord", "--share-id=s1", "--output", "json"])
+assert.strictEqual(Model.parseCreatedAlias('{"item":{"alias_email":"discord.a1b2@passmail.net"}}'), "discord.a1b2@passmail.net")
+assert.strictEqual(Model.parseCreatedAlias("Created alias discord.x9y8@passmail.net\n"), "discord.x9y8@passmail.net")
+assert.strictEqual(Model.quickActionsFor("contact@elliotmoreau.fr", true, "alias", "text").length, 1)
+assert.strictEqual(Model.quickActionsFor("contact@elliotmoreau.fr", true, "", "email").map(function (a) { return a.action }).join(","), "my-email,new-alias")
+
+// Multi-type autofill actions and shell.json settings extraction.
+assert.deepStrictEqual(Model.primaryAutofillAction({ id: "c1", itemType: "credit-card" }, { isTerminal: false }), { mode: "field", field: "number", label: "fill card" })
+assert.deepStrictEqual(Model.primaryAutofillAction({ id: "w1", itemType: "wifi" }, { isTerminal: false }), { mode: "field", field: "password", label: "fill Wi-Fi" })
+assert.deepStrictEqual(Model.primaryAutofillAction({ id: "s1", itemType: "ssh-key" }, { isTerminal: false }), { mode: "field", field: "public_key", label: "fill key" })
+assert.deepStrictEqual(Model.primaryAutofillAction({ id: "n1", itemType: "note" }, { isTerminal: false }), { mode: "field", field: "note", label: "fill note" })
+assert.deepStrictEqual(Model.primaryAutofillAction({ id: "i1", itemType: "identity" }, { isTerminal: false }), { mode: "field", field: "email", label: "fill email" })
+assert.deepStrictEqual(
+  Model.pluginSettingsFromShellConfig(JSON.stringify({ bar: { layout: { right: [{ id: "io.github.cempack.proton-pass", autofillPrompt: "password" }] } } })),
+  { id: "io.github.cempack.proton-pass", autofillPrompt: "password" }
+)
+assert.deepStrictEqual(Model.pluginSettingsFromShellConfig("{}"), {})
+
+// Accented search, exact-title ranking, and null resilience.
+const accentedItems = [
+  { id: "ac1", shareId: "p", title: "GitHub Enterprise", itemType: "login", urls: ["https://ghe.example.com"] },
+  { id: "ac2", shareId: "p", title: "GitHub", itemType: "login", urls: ["https://github.com"] },
+  { id: "ac3", shareId: "p", title: "Crédit Agricole", itemType: "login", urls: ["https://credit-agricole.fr"] },
+  { id: "ac4", shareId: "p", title: "Impôts", itemType: "login", urls: ["https://impots.gouv.fr"] },
+  null
+]
+assert.deepStrictEqual(titles(Model.searchItems(accentedItems, "github")), ["GitHub", "GitHub Enterprise"], "exact title ranks ahead of prefix")
+assert.deepStrictEqual(titles(Model.searchItems(accentedItems, "credit")), ["Crédit Agricole"], "accented titles match plain queries")
+assert.deepStrictEqual(titles(Model.searchItems(accentedItems, "impots")), ["Impôts"])
+assert.deepStrictEqual(titles(Model.searchItems(accentedItems, "crédit")), ["Crédit Agricole"])
+
+// Reverse-DNS generic segments in targetAppLabel and aliasPrefixFor.
+assert.strictEqual(Model.targetAppLabel({ appClass: "com.spotify.Client" }), "Spotify")
+assert.strictEqual(Model.targetAppLabel({ appClass: "org.telegram.desktop" }), "Telegram")
+assert.strictEqual(Model.targetAppLabel({ appClass: "com.stremio.Stremio" }), "Stremio")
+assert.strictEqual(Model.aliasPrefixFor("com.spotify.Client"), "spotify")
+assert.strictEqual(Model.aliasPrefixFor("org.telegram.desktop"), "telegram")
+
+// Multi-word app ranking, punctuation-wrapped titles, generic host exclusion, and alias matching on email fields.
+const multiAppVault = [
+  { id: "m1", shareId: "p", title: "Proton VPN", itemType: "login", urls: ["https://protonvpn.com"] },
+  { id: "m2", shareId: "p", title: "Proton Mail", itemType: "login", urls: ["https://mail.proton.me"] },
+  { id: "m3", shareId: "p", title: "Electron", itemType: "login", urls: ["https://electronjs.org"] },
+  { id: "m4", shareId: "p", title: "Spotify", itemType: "alias", email: "spotify.1a@passmail.net" },
+  { id: "m5", shareId: "p", title: "Crédit Mutuel", itemType: "login", urls: ["https://creditmutuel.fr"] }
+]
+assert.strictEqual(Model.matchItemForApp(multiAppVault, "proton-mail", "Proton Mail", "password").id, "m2", "multi-word exact phrase beats partial token")
+assert.strictEqual(Model.matchItemForApp(multiAppVault, "electron", "(Stremio)", "password"), null)
+assert.deepStrictEqual(Model.suggestedItems(multiAppVault, "electron", "Untitled Document", 4), [], "generic electron class must not suggest Electron login")
+assert.strictEqual(Model.matchItemForApp(multiAppVault, "com.spotify.Client", "Spotify", "email").id, "m4", "alias matches on email field")
+assert.strictEqual(Model.matchItemForApp(multiAppVault, "com.spotify.Client", "Spotify", "password"), null, "alias does not match on password field")
+assert.strictEqual(Model.matchItemForApp(multiAppVault, "credit-mutuel", "Crédit Mutuel", "password").id, "m5", "accented app/title matches")
+
+// Lunar Client + Microsoft OAuth / SSO provider detection and matching.
+assert.strictEqual(Model.detectSsoProvider({ appClass: "Lunarclient", title: "", ssoProvider: "Microsoft" }), "Microsoft")
+assert.strictEqual(Model.detectSsoProvider({ appClass: "Lunarclient", title: "Sign in to your Microsoft account" }), "Microsoft")
+assert.strictEqual(Model.detectSsoProvider({ appClass: "Lunarclient", title: "Sign in to your account" }), "Microsoft")
+assert.strictEqual(Model.detectSsoProvider({ appClass: "Lunarclient", title: "Se connecter à votre compte" }), "Microsoft")
+assert.strictEqual(Model.detectSsoProvider({ appClass: "some-app", title: "Sign in - Google Accounts" }), "Google")
+assert.strictEqual(Model.detectSsoProvider({ appClass: "some-app", title: "Continue with GitHub" }), "GitHub")
+assert.strictEqual(Model.detectSsoProvider({ appClass: "some-app", title: "Sign in to your Epic Games account" }), "Epic Games")
+assert.strictEqual(Model.detectSsoProvider({ appClass: "antigravity", title: "Omarchy Proton Pass Extension" }), "", "no false SSO on non-auth editor title")
+assert.strictEqual(Model.detectSsoProvider({ appClass: "firefox", title: "GitHub - pull requests" }), "", "no false SSO on non-auth browsing title")
+assert.strictEqual(Model.targetAppLabel({ appClass: "Lunarclient", title: "Sign in to your account", ssoProvider: "Microsoft" }), "Microsoft")
+assert.strictEqual(Model.targetAppLabel({ appClass: "Lunarclient", title: "Sign in to your Microsoft account" }), "Microsoft")
+
+const ssoVault = [
+  { id: "l1", shareId: "p", title: "Lunarclient", itemType: "login", username: "lunar", urls: ["https://lunarclient.com"] },
+  { id: "ms1", shareId: "p", title: "Microsoft", itemType: "login", email: "me@outlook.com", urls: ["https://account.microsoft.com"] },
+  { id: "ms2", shareId: "p", title: "Xbox Live", itemType: "login", email: "gamer@live.com", urls: ["https://login.live.com"] },
+  { id: "dc1", shareId: "p", title: "Discord", itemType: "login", email: "me@example.com", urls: ["https://discord.com"] }
+]
+const lunarExplicitTarget = { appClass: "Lunarclient", title: "Sign in", ssoProvider: "Microsoft", field: { kind: "login-text" } }
+const lunarMatched = Model.matchItemsForApp(ssoVault, lunarExplicitTarget)
+assert.strictEqual(lunarMatched[0].id, "ms1", "Microsoft ranks #1 on Lunar Client Microsoft OAuth popup")
+assert.ok(lunarMatched.some(function (x) { return x.id === "ms2" }), "login.live.com alias host also matches Microsoft SSO")
+assert.ok(lunarMatched.findIndex(function (x) { return x.id === "ms1" }) < lunarMatched.findIndex(function (x) { return x.id === "l1" }), "SSO logins rank ahead of host app login")
+assert.strictEqual(
+  Model.matchItemForApp(ssoVault, "Lunarclient", "Sign in to your Microsoft account", "login-text").id,
+  "ms1",
+  "legacy signature detects Microsoft from windowTitle"
+)
+assert.strictEqual(
+  Model.matchItemForApp(ssoVault, "Lunarclient", "Sign in to your account", "login-text").id,
+  "ms1",
+  "legacy signature detects Microsoft from generic Sign in to your account title"
+)
+assert.strictEqual(
+  Model.matchItemForApp([ssoVault[0], ssoVault[3]], lunarExplicitTarget).id,
+  "l1",
+  "falls back to host app login when vault has no Microsoft login"
+)
+assert.strictEqual(Model.suggestedItems(ssoVault, lunarExplicitTarget, 4)[0].id, "ms1")
+assert.strictEqual(Model.suggestedItems(ssoVault, "Lunarclient", "Sign in to your Microsoft account", 4)[0].id, "ms1")
+
+// parseCreatedAlias, quickActionsFor, and parseTotpFeedLine edge cases.
+assert.strictEqual(
+  Model.parseCreatedAlias(JSON.stringify({ item: { content: { content: { Alias: { email: "nested.1@passmail.net" } } } } })),
+  "nested.1@passmail.net"
+)
+assert.strictEqual(Model.parseCreatedAlias(JSON.stringify({ ok: false, message: "error for me@example.com" })), "")
+assert.strictEqual(Model.parseCreatedAlias(JSON.stringify({ email: "not-a-domain@localhost" })), "")
+assert.deepStrictEqual(Model.quickActionsFor("me@example.com", true, "", "otp"), [])
+assert.strictEqual(Model.quickActionsFor("me@example.com", true, "générer", "text")[0].action, "gen-password")
+assert.strictEqual(Model.quickActionsFor("me@example.com", true, "créer alias", "text")[0].action, "new-alias")
+assert.strictEqual(Model.parseTotpFeedLine("[1,2,3]"), null)
+const badPeriodFeed = Model.parseTotpFeedLine(JSON.stringify({ ok: true, codes: { "p/1": { code: "123456", period: -5, expires: 1000 } } }))
+assert.strictEqual(badPeriodFeed.codes["p/1"].period, 30)
+
 console.log("ok")

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import tempfile
 import time
 from pathlib import Path
 
@@ -48,7 +49,7 @@ def has_multiline_secrets(text: str) -> bool:
             in_secret = True
             continue
         if in_secret:
-            if line.startswith("mtime=") or line.startswith("ctime="):
+            if ITEM_FIELD.match(line):
                 in_secret = False
             else:
                 return True
@@ -113,6 +114,9 @@ def parse_keyring(text: str) -> list[dict]:
                 elif line.startswith("ctime="):
                     item["ctime"] = line.split("=", 1)[1]
                     mode = "item"
+                elif line.startswith("display-name="):
+                    item["label"] = line.split("=", 1)[1]
+                    mode = "item"
                 else:
                     mode = "item"
                 continue
@@ -172,10 +176,26 @@ def render_keyring(items: list[dict]) -> str:
     return "\n".join(lines).rstrip() + "\n"
 
 
-def write_empty_keyring(path: Path) -> None:
+def _atomic_write_private(path: Path, text: str) -> None:
     path.parent.mkdir(mode=0o700, exist_ok=True)
-    path.write_text(empty_keyring_text())
-    path.chmod(0o600)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def write_empty_keyring(path: Path) -> None:
+    _atomic_write_private(path, empty_keyring_text())
     pointer = path.parent / "default"
     if not pointer.exists():
         pointer.write_text("Default_keyring\n")
@@ -190,6 +210,5 @@ def repair_keyring_file(path: Path) -> bool:
     if not has_multiline_secrets(text):
         return False
     rendered = render_keyring(parse_keyring(text))
-    path.write_text(rendered)
-    path.chmod(0o600)
+    _atomic_write_private(path, rendered)
     return True

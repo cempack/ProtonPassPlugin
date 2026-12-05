@@ -2,26 +2,33 @@
   "schemaVersion": 1,
   "id": "io.github.cempack.proton-pass",
   "name": "Proton Pass",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "author": "Elliot",
   "license": "MIT",
-  "description": "Search Proton Pass, copy passwords and live 2FA codes, generate passwords and save logins from the Omarchy bar.",
+  "description": "Search Proton Pass, autofill any non-browser text field in Omarchy, copy passwords and live 2FA codes, generate passwords and save logins.",
   "kinds": [
-    "bar-widget"
+    "bar-widget",
+    "overlay",
+    "service"
   ],
+  "keepLoaded": true,
   "entryPoints": {
-    "barWidget": "BarWidget.qml"
+    "barWidget": "BarWidget.qml",
+    "overlay": "QuickFillOverlay.qml",
+    "service": "AutofillService.qml"
   },
   "barWidget": {
     "displayName": "Proton Pass",
-    "description": "Proton Pass search, live 2FA and a password generator.",
+    "description": "Proton Pass search, universal non-browser autofill, live 2FA and a password generator.",
     "category": "Security",
     "allowMultiple": false,
     "defaultSection": "right",
     "defaults": {
       "passCliPath": "pass-cli",
       "cacheMinutes": 15,
-      "clipboardClearSeconds": 0
+      "clipboardClearSeconds": 0,
+      "autofillPrompt": "smart",
+      "excludedApps": ""
     },
     "schema": [
       {
@@ -50,6 +57,26 @@
         "step": 5,
         "defaultValue": 0,
         "description": "Clear the clipboard this many seconds after copying a secret. 0 leaves the clipboard until something else overwrites it."
+      },
+      {
+        "key": "autofillPrompt",
+        "type": "enum",
+        "label": "Floating autofill pill",
+        "options": [
+          "smart",
+          "password",
+          "all",
+          "off"
+        ],
+        "defaultValue": "smart",
+        "description": "When to show the floating fill pill outside browsers: smart (only password, 2FA, email and login dialogs), password (strict password/2FA fields only), all (any single-line text field), or off (shortcut-only)."
+      },
+      {
+        "key": "excludedApps",
+        "type": "string",
+        "label": "Excluded apps",
+        "defaultValue": "",
+        "description": "Comma-separated extra window classes where autofill should stay off (all browsers are already excluded automatically)."
       }
     ]
   }

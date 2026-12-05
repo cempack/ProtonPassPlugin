@@ -711,4 +711,49 @@ assert.strictEqual(Model.totpSecondsRemaining(Date.UTC(2026, 0, 1, 0, 0, 0), 30)
 assert.strictEqual(Model.totpSecondsRemaining(Date.UTC(2026, 0, 1, 0, 0, 1), 30), 29)
 assert.strictEqual(Model.totpSecondsRemaining(Date.UTC(2026, 0, 1, 0, 0, 29), 30), 1)
 
+// Public suffixes (.co.uk / .com.au / .gouv.fr), credential-bearing URLs, IP hosts, and malformed JSON.
+assert.strictEqual(Model.parentHostname("amazon.co.uk"), "")
+assert.strictEqual(Model.parentHostname("login.amazon.co.uk"), "amazon.co.uk")
+assert.strictEqual(Model.parentHostname("impots.gouv.fr"), "")
+assert.strictEqual(Model.parentHostname("cfspart.impots.gouv.fr"), "impots.gouv.fr")
+assert.deepStrictEqual(
+  Model.faviconUrls({ urls: ["https://amazon.co.uk/ap/signin"] }),
+  [originIcon("amazon.co.uk"), gicon("amazon.co.uk")],
+  "never falls back to co.uk as a parent domain"
+)
+assert.deepStrictEqual(
+  Model.faviconUrls({ urls: ["https://login.amazon.co.uk/"] }),
+  [originIcon("login.amazon.co.uk"), gicon("login.amazon.co.uk"), gicon("amazon.co.uk")]
+)
+assert.strictEqual(Model.displayHost("https://user:pass@github.com/org"), "github.com")
+assert.strictEqual(Model.hostnameToken("https://user:pass@github.com/org"), "github")
+assert.strictEqual(Model.hostnameToken("https://127.0.0.1:8080/login"), "")
+assert.strictEqual(Model.hostnameToken("https://cfspart.impots.gouv.fr/"), "impots")
+
+const nestedAlias = Model.normalizeItem({
+  id: "al-nested",
+  share_id: "s1",
+  content: { title: "Shop Alias", content: { Alias: { email: "shop.123@passmail.net" } } }
+}, "Personal")
+assert.strictEqual(nestedAlias.itemType, "alias")
+assert.strictEqual(nestedAlias.email, "shop.123@passmail.net")
+
+const malformedItem = Model.normalizeItem({
+  id: "m1",
+  share_id: "s1",
+  title: { bad: true },
+  item_type: "login",
+  urls: ["https://ok.example", null, { bad: 1 }, 42, "  "],
+  lastUsedAt: -50
+}, "Personal")
+assert.strictEqual(malformedItem.title, "")
+assert.deepStrictEqual(malformedItem.urls, ["https://ok.example"])
+assert.strictEqual(malformedItem.lastUsedAt, 0)
+
+assert.strictEqual(Model.parseFetchResult("[1,2,3]").ok, false)
+const negCache = Model.parseCache(JSON.stringify({ email: "a@b.c", fetchedAt: -10, refreshingAt: -5, items: [] }))
+assert.strictEqual(negCache.fetchedAt, 0)
+assert.strictEqual(negCache.refreshingAt, 0)
+assert.strictEqual(negCache.ok, false)
+
 console.log("ok")

@@ -17,6 +17,7 @@ FocusScope {
   property bool attempted: false
   property bool showPassword: false
   property bool awaitingGenerated: false
+  property bool awaitingAlias: false
 
   readonly property bool titleMissing: titleField.text.trim() === ""
 
@@ -29,11 +30,17 @@ FocusScope {
     attempted = false
     showPassword = password !== ""
     awaitingGenerated = false
+    awaitingAlias = false
     scroller.contentY = 0
   }
 
-  // Leaving the form drops any pending generated password.
-  onVisibleChanged: if (!visible) awaitingGenerated = false
+  // Leaving the form drops any pending generated password or alias.
+  onVisibleChanged: {
+    if (!visible) {
+      awaitingGenerated = false
+      awaitingAlias = false
+    }
+  }
 
   function focusFirst() {
     titleField.forceActiveFocus()
@@ -58,23 +65,59 @@ FocusScope {
   }
 
   function generate() {
+    if (pass.generating) return
     awaitingGenerated = true
     pass.generate({ mode: "random", length: 20 })
   }
 
+  function generateAlias() {
+    if (pass.creatingAlias) return
+    awaitingAlias = true
+    var prefix = Model.aliasPrefixFor(titleField.text.trim() || urlField.text.trim() || "omarchy")
+    pass.notify("Creating hide-my-email alias…", "info")
+    if (!pass.createAlias(prefix, shareId)) {
+      awaitingAlias = false
+      pass.notify("Could not create alias", "error")
+    }
+  }
+
   Connections {
     target: pass
+    ignoreUnknownSignals: true
     function onGeneratedChanged() {
-      if (!root.awaitingGenerated || !root.visible) return
+      if (!root.awaitingGenerated || !root.visible || pass.generated === "") return
       root.awaitingGenerated = false
       passwordField.text = pass.generated
       root.showPassword = true
+    }
+    function onGenerateFailed() {
+      root.awaitingGenerated = false
+    }
+    function onGeneratingChanged() {
+      if (!pass.generating) Qt.callLater(function() {
+        if (root.awaitingGenerated) root.awaitingGenerated = false
+      })
+    }
+    function onAliasCreated(aliasEmail) {
+      if (!root.awaitingAlias || !root.visible) return
+      root.awaitingAlias = false
+      usernameField.text = aliasEmail
+      pass.notify("Alias created", "success")
+    }
+    function onAliasFailed() {
+      root.awaitingAlias = false
+    }
+    function onCreatingAliasChanged() {
+      if (!pass.creatingAlias) Qt.callLater(function() {
+        if (root.awaitingAlias) root.awaitingAlias = false
+      })
     }
   }
 
   // Keys shared by every field.
   function fieldKey(event, next) {
     var ctrl = (event.modifiers & Qt.ControlModifier) !== 0
+    var shift = (event.modifiers & Qt.ShiftModifier) !== 0
     if (event.key === Qt.Key_Escape) {
       panel.back()
     } else if ((event.key === Qt.Key_Return || event.key === Qt.Key_Enter) && (ctrl || !next)) {
@@ -83,6 +126,8 @@ FocusScope {
       next.forceActiveFocus()
     } else if (ctrl && event.key === Qt.Key_G) {
       generate()
+    } else if (ctrl && shift && event.key === Qt.Key_A) {
+      generateAlias()
     } else {
       return
     }
@@ -97,6 +142,12 @@ FocusScope {
     clip: true
     boundsBehavior: Flickable.StopAtBounds
     ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+
+    WheelHandler {
+      acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
+      target: null
+      onWheel: function(event) { Util.wheelScroll(scroller, event, Style.space(40) * 3) }
+    }
 
     ColumnLayout {
       id: form
@@ -115,19 +166,33 @@ FocusScope {
       Text {
         visible: root.attempted && root.titleMissing
         text: "A title is required."
+        textFormat: Text.PlainText
         color: panel.urgent
         font.family: panel.fontFamily
         font.pixelSize: Style.font.caption
       }
 
       FormLabel { text: "Username or email" }
-      TextField {
-        id: usernameField
+      RowLayout {
         Layout.fillWidth: true
-        placeholderText: "you@example.com"
-        foreground: panel.foreground
-        font.family: panel.fontFamily
-        Keys.onPressed: function(event) { root.fieldKey(event, urlField) }
+        spacing: Style.space(4)
+
+        TextField {
+          id: usernameField
+          Layout.fillWidth: true
+          placeholderText: "you@example.com"
+          foreground: panel.foreground
+          font.family: panel.fontFamily
+          Keys.onPressed: function(event) { root.fieldKey(event, urlField) }
+        }
+        PanelActionButton {
+          iconText: "󰗹"
+          tooltipText: "Generate hide-my-email alias (Ctrl+Shift+A)"
+          enabled: !pass.creatingAlias
+          foreground: panel.foreground
+          fontFamily: panel.fontFamily
+          onClicked: root.generateAlias()
+        }
       }
 
       FormLabel { text: "Website" }
@@ -149,7 +214,8 @@ FocusScope {
           id: passwordField
           Layout.fillWidth: true
           placeholderText: "Blank = generate on save"
-          password: !root.showPassword
+          password: true
+          revealed: root.showPassword
           foreground: panel.foreground
           font.family: root.showPassword ? "monospace" : panel.fontFamily
           Keys.onPressed: function(event) { root.fieldKey(event, null) }
@@ -210,6 +276,7 @@ FocusScope {
 
     Text {
       id: labelText
+      textFormat: Text.PlainText
       color: panel.foreground
       font.family: panel.fontFamily
       font.pixelSize: Style.font.caption
@@ -218,6 +285,7 @@ FocusScope {
     Text {
       visible: parent.required
       text: "required"
+      textFormat: Text.PlainText
       color: panel.dim
       font.family: panel.fontFamily
       font.pixelSize: Style.font.caption

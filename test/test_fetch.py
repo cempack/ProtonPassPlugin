@@ -153,6 +153,35 @@ class SanitizeTests(unittest.TestCase):
         self.assertIsNone(fetch.sanitize_item({"title": "no id"}, "V"))
         self.assertIsNone(fetch.sanitize_item("nope", "V"))
 
+    def test_mixed_case_item_type_and_flat_content_and_extra_totp(self) -> None:
+        raw = {
+            "id": "i-extra",
+            "share_id": "s1",
+            "item_type": "Login",
+            "content": {
+                "title": "Portal",
+                "Login": {"username": "u1", "email": "u1@example.com", "urls": ["https://portal.example"]},
+                "extra_fields": [{"name": "Backup 2FA", "content": {"Totp": "otpauth://totp/x?secret=GEZDGNBV"}}],
+            },
+        }
+        clean = fetch.sanitize_item(raw, "Work")
+        self.assertIsNotNone(clean)
+        self.assertEqual(clean["item_type"], "login")
+        self.assertEqual(clean["username"], "u1")
+        self.assertTrue(clean["has_totp"])
+        self.assertNotIn("GEZDGNBV", json.dumps(clean))
+
+    def test_alias_email_extracted_from_nested_payload(self) -> None:
+        clean = fetch.sanitize_item({
+            "id": "al2",
+            "share_id": "s1",
+            "content": {"title": "News", "content": {"Alias": {"email": "news.99@passmail.net"}}},
+        }, "Personal")
+        self.assertIsNotNone(clean)
+        self.assertEqual(clean["item_type"], "alias")
+        self.assertEqual(clean["email"], "news.99@passmail.net")
+        self.assertTrue(clean["complete"])
+
 
 class ShowSecretsFallbackTests(FetchTestCase):
     def test_falls_back_to_metadata_when_show_secrets_is_refused(self) -> None:
@@ -180,6 +209,18 @@ class ShowSecretsFallbackTests(FetchTestCase):
         with mock.patch.object(fetch, "run_cli", side_effect=fake):
             result = fetch.list_vault_items("pass-cli", {"share_id": "s1", "name": "V"})
         self.assertEqual(result["status"], "unauthenticated")
+        self.assertEqual(len(calls), 1)
+
+    def test_timeout_does_not_retry_without_show_secrets(self) -> None:
+        calls = []
+
+        def fake(cli, args, timeout=None):
+            calls.append(args)
+            return subprocess.CompletedProcess(args, 124, "", "timeout waiting for pass-cli")
+
+        with mock.patch.object(fetch, "run_cli", side_effect=fake):
+            result = fetch.list_vault_items("pass-cli", {"share_id": "s1", "name": "V"})
+        self.assertFalse(result["ok"])
         self.assertEqual(len(calls), 1)
 
 
@@ -312,6 +353,17 @@ class LockTests(FetchTestCase):
         self.assertEqual(payload.get("items"), [])
         run_cli.assert_not_called()
 
+    def test_non_regular_lock_path_fails_safely(self) -> None:
+        lock_path = fetch.lock_file_path()
+        os.makedirs(lock_path, mode=0o700, exist_ok=True)
+        with mock.patch.object(fetch, "run_cli") as run_cli:
+            with mock.patch.object(fetch.shutil, "which", return_value="/usr/bin/pass-cli"):
+                code, payload = self._capture_main()
+        self.assertEqual(code, 0)
+        self.assertEqual(payload.get("ok"), False)
+        self.assertEqual(payload.get("status"), "error")
+        run_cli.assert_not_called()
+
 
 class TimeoutTests(FetchTestCase):
     def test_run_cli_passes_timeout_and_maps_expiry(self) -> None:
@@ -367,6 +419,29 @@ class TimeoutTests(FetchTestCase):
             timeout = call.kwargs.get("timeout")
             self.assertIsNotNone(timeout)
             self.assertGreater(timeout, 0)
+
+    def test_run_cli_maps_file_not_found_and_permission_error(self) -> None:
+        with mock.patch.object(fetch, "cli_env", return_value={}):
+            with mock.patch("subprocess.run", side_effect=FileNotFoundError("no such file")):
+                res1 = fetch.run_cli("pass-cli", ["info"])
+            with mock.patch("subprocess.run", side_effect=PermissionError("permission denied")):
+                res2 = fetch.run_cli("pass-cli", ["info"])
+        self.assertEqual(res1.returncode, 127)
+        self.assertEqual(fetch.classify(res1.stderr, res1.returncode), "missing")
+        self.assertEqual(res2.returncode, 126)
+        self.assertIn("permission", res2.stderr.lower())
+
+    def test_non_executable_cli_path_reports_missing(self) -> None:
+        fake_cli = os.path.join(self._tmp.name, "not-exec")
+        with open(fake_cli, "w", encoding="utf-8") as fd:
+            fd.write("#!/bin/sh\n")
+        os.chmod(fake_cli, 0o600)
+        buf = io.StringIO()
+        with mock.patch.object(sys, "stdout", buf):
+            fetch.scan(fake_cli)
+        payload = json.loads(buf.getvalue().strip())
+        self.assertEqual(payload["ok"], False)
+        self.assertEqual(payload["status"], "missing")
 
 
 class ClassificationTests(unittest.TestCase):
@@ -574,6 +649,18 @@ class PartialVaultTests(FetchTestCase):
         self.assertNotIn("--filter-type", args)
         self.assertIn("--filter-state", args)
         self.assertIn("active", args)
+
+    def test_alias_keeps_alias_email(self) -> None:
+        cleaned = fetch.sanitize_item({
+            "id": "al1",
+            "share_id": "s1",
+            "alias_email": "shop.abc@passmail.net",
+            "content": {"title": "Shop", "content": {"Alias": None}},
+        }, "Personal")
+        self.assertIsNotNone(cleaned)
+        self.assertEqual(cleaned["item_type"], "alias")
+        self.assertEqual(cleaned["email"], "shop.abc@passmail.net")
+        self.assertTrue(cleaned["complete"])
 
 
 if __name__ == "__main__":

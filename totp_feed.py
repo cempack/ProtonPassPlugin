@@ -40,7 +40,7 @@ class Totp:
         self.digest = ALGORITHMS[algorithm]
 
     def code(self, now: float) -> str:
-        counter = int(now // self.period)
+        counter = max(0, int(now // self.period))
         mac = hmac.new(self.secret, struct.pack(">Q", counter), self.digest).digest()
         offset = mac[-1] & 0x0F
         value = struct.unpack(">I", mac[offset:offset + 4])[0] & 0x7FFFFFFF
@@ -51,7 +51,9 @@ class Totp:
 
 
 def _b32(secret: str) -> Optional[bytes]:
-    cleaned = "".join(secret.split()).replace("-", "").upper()
+    if not isinstance(secret, str):
+        return None
+    cleaned = "".join(secret.split()).replace("-", "").upper().rstrip("=")
     if not cleaned:
         return None
     try:
@@ -62,7 +64,9 @@ def _b32(secret: str) -> Optional[bytes]:
 
 def parse_totp(uri: str) -> Optional[Totp]:
     """Accept an otpauth:// URI or a bare base32 seed. Unsupported variants return None."""
-    text = (uri or "").strip()
+    if not isinstance(uri, str):
+        return None
+    text = uri.strip()
     if not text:
         return None
     if not text.lower().startswith("otpauth://"):
@@ -82,33 +86,52 @@ def parse_totp(uri: str) -> Optional[Totp]:
         period = int(query.get("period", 30))
     except ValueError:
         return None
-    algorithm = query.get("algorithm", "SHA1").upper()
+    algorithm = query.get("algorithm", "SHA1").upper().replace("-", "")
     if algorithm not in ALGORITHMS or not 6 <= digits <= 8 or not 1 <= period <= 300:
         return None
     return Totp(secret, digits, period, algorithm)
 
 
+BLOCKING_STATUSES = {"migration-required", "locked", "unauthenticated", "missing"}
+
+
 def load_seeds(cli: str, share_ids: list[str]) -> tuple[dict[str, Totp], str]:
     seeds: dict[str, Totp] = {}
-    for share_id in share_ids:
+    unique_shares = list(dict.fromkeys(sid for sid in share_ids if isinstance(sid, str) and sid))
+    if not unique_shares:
+        return seeds, "ready"
+    succeeded = 0
+    failed = 0
+    for share_id in unique_shares:
         result = fetch.run_cli(
             cli,
             ["item", "list", f"--share-id={share_id}", "--filter-state", "active", "--output", "json", "--show-secrets"],
         )
         if result.returncode != 0:
-            return {}, fetch.classify(result.stderr or result.stdout or "", result.returncode)
+            status = fetch.classify(result.stderr or result.stdout or "", result.returncode)
+            if status in BLOCKING_STATUSES:
+                return {}, status
+            failed += 1
+            continue
         try:
             items = fetch.as_list(json.loads(result.stdout or "[]"))
         except json.JSONDecodeError:
-            return {}, "error"
+            failed += 1
+            continue
         del result
+        succeeded += 1
         for item in items:
-            _, payload = fetch._tagged(item) if isinstance(item, dict) else ("", {})
-            totp = parse_totp(payload.get("totp_uri") or "") if payload else None
-            item_id = item.get("id") if isinstance(item, dict) else None
+            if not isinstance(item, dict):
+                continue
+            _, payload = fetch._tagged(item)
+            raw_uri = payload.get("totp_uri") or payload.get("totpUri") or fetch._extra_totp_uri(item)
+            totp = parse_totp(raw_uri) if isinstance(raw_uri, str) and raw_uri else None
+            item_id = item.get("id")
             if totp and isinstance(item_id, str) and item_id:
                 seeds[f"{share_id}/{item_id}"] = totp
         del items
+    if succeeded == 0 and failed > 0:
+        return {}, "error"
     return seeds, "ready"
 
 
@@ -137,16 +160,24 @@ def main(argv: list[str]) -> int:
     share_ids = [share_id for share_id in argv[2:] if share_id]
     seeds, status = load_seeds(cli, share_ids)
     if status != "ready":
-        fetch.emit({"ok": False, "status": status, "codes": {}})
+        try:
+            fetch.emit({"ok": False, "status": status, "codes": {}})
+        except BrokenPipeError:
+            pass
         return 0
-    started = time.time()
+    started = time.monotonic()
     next_expiry = 0.0
-    while time.time() - started < MAX_LIFETIME:
+    last_now = 0.0
+    while time.monotonic() - started < MAX_LIFETIME:
         now = time.time()
-        if now >= next_expiry:
+        if now >= next_expiry or now < last_now:
             codes = snapshot(seeds, now)
-            fetch.emit({"ok": True, "status": "ready", "now": int(now), "codes": codes})
+            try:
+                fetch.emit({"ok": True, "status": "ready", "now": int(now), "codes": codes})
+            except BrokenPipeError:
+                return 0
             next_expiry = min((entry["expires"] for entry in codes.values()), default=now + MAX_LIFETIME)
+        last_now = now
         if stdin_closed(max(0.05, min(1.0, next_expiry - time.time()))):
             break
     return 0

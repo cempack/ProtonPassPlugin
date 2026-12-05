@@ -13,6 +13,7 @@ Item {
   visible: false
 
   property var settings: ({})
+  property bool backgroundSync: true
 
   // ── List state ──────────────────────────────────────────────────────────────
   property string status: "idle"  // idle | loading | ready | missing | unauthenticated | locked | migration-required | error
@@ -44,7 +45,10 @@ Item {
   property string notice: ""
   property string noticeTone: "info"  // info | success | error
   readonly property bool copying: copyJob.running || clipboardJob.running
-  readonly property bool creating: createJob.running || _pendingCreate !== null
+  readonly property bool creating: createJob.running || createGenerateJob.running || _pendingCreate !== null
+  readonly property bool creatingAlias: aliasJob.running
+  readonly property bool filling: autofillJob.running
+  readonly property string excludedApps: String(setting("excludedApps", "") || "")
 
   readonly property bool needsSignIn: Model.isSessionBlockingStatus(status)
   readonly property int cacheMs: {
@@ -66,12 +70,17 @@ Item {
   readonly property int peerLockMs: 90000
 
   signal copied(string label)
+  signal filled(string label)
+  signal autofillFailed(string message)
+  signal generateFailed(string message)
+  signal aliasCreated(string aliasEmail)
+  signal aliasFailed(string message)
+  signal targetInspected(var target)
   signal created()
   signal createFailed(string message)
   signal itemUpdated(var item)
 
   property var _pendingCreate: null
-  property bool _signInCancelled: false
   property bool _dirReady: false
   property bool _cacheHydrated: false
   property bool _startupRefreshDone: false
@@ -80,6 +89,7 @@ Item {
   property double _peerRefreshingAt: 0
   property string _lastCacheText: ""
   property bool _liveTotpWanted: false
+  property string _liveTotpShares: ""
 
   function setting(name, fallback) {
     var value = settings ? settings[name] : undefined
@@ -129,9 +139,16 @@ Item {
   function blockSession(kind) {
     stopLiveTotp()
     closeInspector()
+    clearNotice()
     status = kind
     lastError = statusMessageFor(kind, "")
     refreshing = false
+    generated = ""
+    if (_pendingCreate !== null) {
+      createGenerateJob.stop()
+      _pendingCreate = null
+      createFailed(lastError)
+    }
   }
 
   function applyReady() {
@@ -162,7 +179,7 @@ Item {
   }
 
   function refresh(force, silent) {
-    if (fetchJob.running) return
+    if (fetchJob.running || signingIn) return
     if (needsSignIn && force !== true) return
     if (force !== true && (!isStale() || isPeerRefreshing())) return
     if (silent !== true || items.length === 0) {
@@ -192,7 +209,7 @@ Item {
       } else {
         var message = statusMessageFor(kind, parsed.message || result.stderr || result.stdout)
         if (items.length === 0) {
-          status = kind
+          status = "error"
           lastError = message
         } else {
           notify(message, "error")
@@ -218,15 +235,20 @@ Item {
     _peerRefreshingAt = parsed.refreshingAt || 0
     _cacheHydrated = true
     if (parsed.ok && parsed.fetchedAt >= fetchedAt) {
+      var wasNewer = parsed.fetchedAt > fetchedAt
       email = parsed.email || email
       items = Model.mergeItemLists(items, parsed.items)
-      if (parsed.fetchedAt > fetchedAt) {
+      if (wasNewer) {
         fetchWarningMetadata = parsed.warning || null
         fetchWarning = parsed.warning ? String(parsed.warning.message || "") : ""
       }
       fetchedAt = parsed.fetchedAt
-      if ((items.length > 0 || parsed.fetchedAt > 0) && (status === "idle" || status === "loading"))
+      var hasData = items.length > 0 || parsed.fetchedAt > 0
+      if (hasData && (wasNewer || status === "idle" || status === "loading" || status === "error")) {
         applyReady()
+      } else if (status === "ready" && _liveTotpWanted) {
+        startLiveTotp()
+      }
     }
     afterCacheReady()
   }
@@ -239,7 +261,7 @@ Item {
     }
     if (_startupRefreshDone) return
     _startupRefreshDone = true
-    if (!fetchJob.running && (items.length === 0 || isStale())) refresh(false)
+    if (root.backgroundSync && !fetchJob.running && (items.length === 0 || isStale())) refresh(false)
   }
 
   function writeCache(refreshingAt) {
@@ -286,9 +308,12 @@ Item {
   // A locked or unreadable session belongs to this plugin alone, so it is cleared first.
   function signIn() {
     if (signingIn || status === "missing") return
+    if (fetchJob.running) {
+      fetchJob.stop()
+      refreshing = false
+    }
     var reset = status === "locked" || status === "migration-required"
     signingIn = true
-    _signInCancelled = false
     lastError = ""
     loginJob.run(["sh", "-c",
       'if [ "$2" = reset ]; then "$1" logout --force >/dev/null 2>&1; fi; exec "$1" login',
@@ -302,7 +327,7 @@ Item {
   }
 
   function handleSignInLine(line) {
-    var url = String(line || "").trim()
+    var url = Model.cleanCliText(line)
     if (!/^https:\/\/account\.proton\.me\/\S+$/.test(url)) return
     Quickshell.execDetached(["xdg-open", url])
   }
@@ -323,40 +348,105 @@ Item {
   // ── Clipboard ───────────────────────────────────────────────────────────────
 
   // Copies one field straight from pass-cli to wl-copy; the secret never enters QML.
+  // --sensitive marks the selection so Omarchy's clipboard history never records it.
   function copyField(item, field, label) {
     var uri = Model.passUri(item, field || "password")
     if (uri === "" || copying) return
     touchItem(item)
     clearNotice()
-    clipboardClearTimer.stop()
     copyJob.label = label || Model.fieldLabel(field)
     copyJob.run(["timeout", "--signal=TERM", "--kill-after=2s", "30s",
-      "bash", "-o", "pipefail", "-c", "\"$0\" item view \"$1\" | wl-copy", passCli, uri])
+      "bash", "-o", "pipefail", "-c", "\"$0\" item view \"$1\" | wl-copy --sensitive >/dev/null 2>&1", passCli, uri])
   }
 
   // Copies a value the panel already holds (a 2FA code, a generated password).
-  function copyText(value, label) {
+  // Redirects wl-copy stdout/stderr to /dev/null so its forked selection server
+  // never holds CliJob's pipes open until timeout.
+  function copyText(value, label, sensitive) {
     var text = String(value || "")
-    if (text === "" || clipboardJob.running) return
+    if (text === "" || copying) return
     clearNotice()
-    clipboardClearTimer.stop()
     clipboardJob.label = label || "Value"
-    clipboardJob.run(["timeout", "--signal=TERM", "--kill-after=2s", "30s", "wl-copy"], text)
+    clipboardJob.sensitive = sensitive !== false
+    var cmd = ["timeout", "--signal=TERM", "--kill-after=2s", "30s",
+      "sh", "-c", 'wl-copy "$@" >/dev/null 2>&1', "wl-copy-wrap"]
+    if (sensitive !== false) cmd.push("--sensitive")
+    clipboardJob.run(cmd, text)
   }
 
   function copyLiveCode(item) {
-    var entry = liveCodes[Model.itemKey(item)]
+    if (copying) return false
+    var entry = Model.liveCode(liveCodes, item, Date.now())
     if (!entry || !entry.code) return false
     touchItem(item)
-    copyText(entry.code, "2FA code")
+    copyText(entry.code, "2FA code", true)
     return true
   }
 
-  function finishCopy(result, label) {
+  // ── System-wide autofill (non-browser text fields) ──────────────────────────
+
+  function inspectTarget() {
+    var args = ["python3", pluginFile("autofill.py"), "inspect"]
+    if (excludedApps !== "") args.push("--exclude", excludedApps)
+    inspectTargetJob.run(args)
+  }
+
+  function autofillItem(target, item, mode, options) {
+    if (!target || !target.eligible || !item || filling) return false
+    var opts = options || {}
+    touchItem(item)
+    var fieldKind = target.field ? String(target.field.kind || "") : ""
+    var preferEmail = opts.preferEmail === true || mode === "email" || fieldKind === "email" || fieldKind === "login-text"
+    var payload = {
+      cli: passCli,
+      targetAddress: String(target.address || ""),
+      isTerminal: target.isTerminal === true,
+      excludedApps: excludedApps,
+      mode: String(mode || "password"),
+      shareId: String(item.shareId || ""),
+      itemId: String(item.id || ""),
+      field: String(opts.field || ""),
+      username: String(item.username || ""),
+      email: String(item.email || ""),
+      preferEmail: preferEmail,
+      value: String(opts.value || ""),
+      autoSubmit: opts.autoSubmit === true,
+      waitMs: Number(opts.waitMs || 140)
+    }
+    autofillJob.label = String(opts.label || (
+      mode === "login" ? "Login"
+      : mode === "totp" ? "2FA code"
+      : mode === "email" ? "Email"
+      : Model.fieldLabel(opts.field || mode)
+    ))
+    autofillJob.run(["python3", pluginFile("autofill.py"), "fill"], JSON.stringify(payload) + "\n")
+    return true
+  }
+
+  function autofillText(target, value, label, autoSubmit) {
+    var text = String(value || "")
+    if (!target || !target.eligible || text === "" || filling) return false
+    var payload = {
+      cli: passCli,
+      targetAddress: String(target.address || ""),
+      isTerminal: target.isTerminal === true,
+      excludedApps: excludedApps,
+      mode: "text",
+      value: text,
+      autoSubmit: autoSubmit === true,
+      waitMs: 140
+    }
+    autofillJob.label = String(label || "Value")
+    autofillJob.run(["python3", pluginFile("autofill.py"), "fill"], JSON.stringify(payload) + "\n")
+    return true
+  }
+
+  function finishCopy(result, label, sensitive) {
     if (result.ok) {
       notify(label + " copied", "success")
       copied(label)
-      if (clipboardClearMs > 0) clipboardClearTimer.restart()
+      if (sensitive !== false && clipboardClearMs > 0) clipboardClearTimer.restart()
+      else clipboardClearTimer.stop()
     } else {
       handleFailure(result, "Could not copy " + label.toLowerCase() + ".")
     }
@@ -397,15 +487,28 @@ Item {
 
   function startLiveTotp() {
     _liveTotpWanted = true
-    if (totpFeed.running || status !== "ready") return
+    if (status !== "ready") return
     var shareIds = Model.totpShareIds(items)
-    if (shareIds.length === 0) return
+    if (shareIds.length === 0) {
+      if (totpFeed.running) {
+        totpFeed.stop()
+        _liveTotpShares = ""
+        liveCodes = ({})
+      }
+      return
+    }
+    var sharesKey = shareIds.join(",")
+    if (totpFeed.running && _liveTotpShares === sharesKey) return
+    restartFeed.stop()
+    _liveTotpShares = sharesKey
     totpFeed.run(["python3", pluginFile("totp_feed.py"), passCli].concat(shareIds))
   }
 
   function stopLiveTotp() {
     _liveTotpWanted = false
+    restartFeed.stop()
     totpFeed.stop()
+    _liveTotpShares = ""
     liveCodes = ({})
   }
 
@@ -422,12 +525,37 @@ Item {
   // ── Generator & creation ────────────────────────────────────────────────────
 
   function generate(options) {
-    generateJob.forCreate = false
+    if (status === "missing") {
+      var msg = statusMessageFor("missing", "")
+      notify(msg, "error")
+      generateFailed(msg)
+      return
+    }
     generateJob.run([passCli].concat(Model.generatorArgs(options)))
+  }
+
+  function createAlias(prefix, shareId) {
+    if (creatingAlias) return false
+    if (status === "missing") {
+      var msg = statusMessageFor("missing", "")
+      notify(msg, "error")
+      aliasFailed(msg)
+      return false
+    }
+    var vaults = Model.vaultsFromItems(items)
+    var chosenShare = String(shareId || (vaults.length > 0 ? vaults[0].shareId : ""))
+    aliasJob.run([passCli].concat(Model.buildCreateAliasArgs(prefix, chosenShare)))
+    return true
   }
 
   function createLogin(fields) {
     if (creating) return
+    if (status === "missing") {
+      var msg = statusMessageFor("missing", "")
+      notify(msg, "error")
+      createFailed(msg)
+      return
+    }
     var data = fields || {}
     var title = String(data.title || "").trim()
     if (title === "") {
@@ -445,8 +573,7 @@ Item {
     if (request.password === "") {
       // Generate first, then create with the result over stdin.
       _pendingCreate = request
-      generateJob.forCreate = true
-      generateJob.run([passCli].concat(Model.generatorArgs({ mode: "random", length: 20 })))
+      createGenerateJob.run([passCli].concat(Model.generatorArgs({ mode: "random", length: 20 })))
       return
     }
     startCreate(request)
@@ -498,14 +625,15 @@ Item {
     id: copyJob
     property string label: "Password"
     environment: root.passCliEnvironment
-    onFinished: function(result) { root.finishCopy(result, label) }
+    onFinished: function(result) { root.finishCopy(result, label, true) }
   }
 
   CliJob {
     id: clipboardJob
     property string label: "Value"
+    property bool sensitive: true
     timeoutMs: 35000
-    onFinished: function(result) { root.finishCopy(result, label) }
+    onFinished: function(result) { root.finishCopy(result, label, sensitive) }
   }
 
   CliJob {
@@ -513,11 +641,13 @@ Item {
     environment: root.passCliEnvironment
     onFinished: function(result) {
       if (!result.ok) {
+        root.inspectorKey = ""
         root.handleFailure(result, "Could not open this item.")
         return
       }
       var parsed = Model.parseItemInspector(result.stdout)
       if (!parsed) {
+        root.inspectorKey = ""
         root.notify("Could not read this item.", "error")
         return
       }
@@ -544,6 +674,11 @@ Item {
     holdStdin: true
     onLine: function(text) { root.applyLiveCodes(text) }
     onFinished: function(result) {
+      root._liveTotpShares = ""
+      if (!result.ok && Model.isSessionBlockingStatus(result.kind)) {
+        root.blockSession(result.kind)
+        return
+      }
       // The feed ends itself after a while; keep codes flowing while someone is looking.
       if (root._liveTotpWanted && result.ok) restartFeed.restart()
     }
@@ -551,22 +686,31 @@ Item {
 
   CliJob {
     id: generateJob
-    property bool forCreate: false
     environment: root.passCliEnvironment
     maxOutput: 4096
     onFinished: function(result) {
       var password = result.ok ? Model.parseGeneratedPassword(result.stdout) : ""
-      if (!forCreate) {
-        if (password !== "") root.generated = password
-        else root.handleFailure(result.ok ? { kind: "error", stderr: "No password was generated." } : result, "Could not generate a password.")
+      if (password !== "") {
+        root.generated = password
         return
       }
+      root.handleFailure(result.ok ? { kind: "error", stderr: "No password was generated." } : result, "Could not generate a password.")
+      root.generateFailed(root.notice || root.lastError)
+    }
+  }
+
+  CliJob {
+    id: createGenerateJob
+    environment: root.passCliEnvironment
+    maxOutput: 4096
+    onFinished: function(result) {
       var pending = root._pendingCreate
       if (!pending) return
+      var password = result.ok ? Model.parseGeneratedPassword(result.stdout) : ""
       if (password === "") {
         root._pendingCreate = null
         root.handleFailure(result.ok ? { kind: "error", stderr: "No password was generated." } : result, "Could not generate a password.")
-        root.createFailed(root.notice)
+        root.createFailed(root.notice || root.lastError)
         return
       }
       pending.password = password
@@ -586,6 +730,66 @@ Item {
       }
       root.handleFailure(result, "Could not create the login.")
       root.createFailed(root.notice || root.lastError)
+    }
+  }
+
+  CliJob {
+    id: aliasJob
+    environment: root.passCliEnvironment
+    maxOutput: 16384
+    onFinished: function(result) {
+      if (result.ok) {
+        var aliasEmail = Model.parseCreatedAlias(result.stdout)
+        if (aliasEmail !== "") {
+          root.aliasCreated(aliasEmail)
+          root.refresh(true, true)
+          return
+        }
+        root.notify("Could not read generated alias.", "error")
+        root.aliasFailed(root.notice)
+        return
+      }
+      root.handleFailure(result, "Could not create alias.")
+      root.aliasFailed(root.notice || root.lastError)
+    }
+  }
+
+  CliJob {
+    id: inspectTargetJob
+    timeoutMs: 3000
+    maxOutput: 16384
+    onFinished: function(result) {
+      if (!result.ok) {
+        root.targetInspected(null)
+        return
+      }
+      var parsed = Model.parseJson(result.stdout)
+      root.targetInspected(parsed && typeof parsed === "object" ? parsed : null)
+    }
+  }
+
+  CliJob {
+    id: autofillJob
+    property string label: "Password"
+    environment: root.passCliEnvironment
+    timeoutMs: 25000
+    maxOutput: 8192
+    onFinished: function(result) {
+      var parsed = Model.parseJson(result.stdout)
+      if (result.ok && parsed && parsed.ok === true) {
+        root.filled(label)
+        return
+      }
+      if (parsed && (Model.isSessionBlockingStatus(parsed.status) || parsed.status === "missing")) {
+        root.blockSession(parsed.status)
+        root.autofillFailed(root.lastError)
+        return
+      }
+      var msg = parsed && parsed.message ? String(parsed.message) : ""
+      if (!msg && !result.ok) msg = root.statusMessageFor(result.kind, result.stderr)
+      var finalMsg = msg || ("Could not fill " + label.toLowerCase() + ".")
+      root.notify(finalMsg, "error")
+      root.autofillFailed(finalMsg)
     }
   }
 
@@ -612,7 +816,7 @@ Item {
   Timer {
     id: restartFeed
     interval: 250
-    onTriggered: root.startLiveTotp()
+    onTriggered: if (root._liveTotpWanted) root.startLiveTotp()
   }
 
   // Drives countdown rings and the inspector's 2FA refresh.
@@ -632,7 +836,7 @@ Item {
 
   Timer {
     interval: 60000
-    running: true
+    running: root.backgroundSync
     repeat: true
     onTriggered: {
       if (root._cacheHydrated && !fetchJob.running && !root.needsSignIn && root.status !== "missing" && root.isStale())
@@ -640,7 +844,10 @@ Item {
     }
   }
 
-  Component.onCompleted: ensureKeyring.running = true
+  Component.onCompleted: {
+    if (root.backgroundSync) ensureKeyring.running = true
+    else ensureDirs.running = true
+  }
 
   Process {
     id: ensureKeyring
@@ -667,6 +874,7 @@ Item {
     onLoaded: {
       if (root._writingCache) return
       var raw = text()
+      if (root._cacheHydrated && raw === root._lastCacheText) return
       root._lastCacheText = raw
       root.applyCache(raw)
     }

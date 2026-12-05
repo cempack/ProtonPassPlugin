@@ -107,6 +107,26 @@ class KeyringStoreTests(unittest.TestCase):
         self.assertEqual(keyring_store.OMARCHY_LABEL, "Default keyring")
         self.assertNotEqual(keyring_store.OMARCHY_LABEL, keyring_store.GNOME_CREATE_LABEL)
 
+    def test_atomic_repair_sets_mode_0600_and_leaves_no_temp_files(self) -> None:
+        import os
+        import stat
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "Default_keyring.keyring"
+            path.write_text(MULTILINE_JSON)
+            os.chmod(path, 0o644)
+            self.assertTrue(keyring_store.repair_keyring_file(path))
+            self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
+            self.assertEqual([p.name for p in Path(tmp).iterdir()], ["Default_keyring.keyring"])
+
+    def test_write_empty_keyring_creates_private_file_and_pointer(self) -> None:
+        import os
+        import stat
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "Default_keyring.keyring"
+            self.assertTrue(keyring_store.repair_keyring_file(path))
+            self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
+            self.assertEqual((Path(tmp) / "default").read_text(), "Default_keyring\n")
+
 
 if __name__ == "__main__":
     unittest.main()
