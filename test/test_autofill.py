@@ -665,7 +665,7 @@ class PerformFillSafetyTests(unittest.TestCase):
             mock.patch.object(autofill, "query_active_window", return_value=win),
             mock.patch.object(autofill, "save_clipboard", return_value=("text/plain", b"old")),
             mock.patch.object(autofill, "restore_clipboard") as restore_mock,
-            mock.patch.object(autofill, "paste_chunk", side_effect=lambda v, t: (pasted.append(v) or (True, "h-" + v))),
+            mock.patch.object(autofill, "paste_chunk", side_effect=lambda v, t, **_k: (pasted.append(v) or (True, "h-" + v))),
             mock.patch.object(autofill, "send_key_state", return_value=False),
             mock.patch.object(autofill.time, "sleep"),
         ):
@@ -685,13 +685,16 @@ class PerformFillSafetyTests(unittest.TestCase):
     def test_login_fill_pastes_user_tab_password_and_restores_clipboard(self):
         win = {"address": "0xabc", "class": "antigravity", "tags": []}
         events = []
+        targets = []
 
-        def fake_paste(val, is_term):
+        def fake_paste(val, is_term, target_address=""):
             events.append(("paste", val, is_term))
+            targets.append(target_address)
             return True, "hash-" + val
 
-        def fake_key(mods, key, hold_sec=0.045):
+        def fake_key(mods, key, hold_sec=0.045, window_address=""):
             events.append(("key", mods, key))
+            targets.append(window_address)
             return True
 
         with (
@@ -721,6 +724,7 @@ class PerformFillSafetyTests(unittest.TestCase):
             ("paste", "s3cr3t!", False),
         ])
         restore_mock.assert_called_once_with(("text/plain", b"old"), "hash-s3cr3t!")
+        self.assertEqual(set(targets), {"0xabc"}, "every paste and key names the confirmed window")
 
     def test_terminal_login_skips_username_tab_even_if_flag_omitted_in_request(self):
         win = {"address": "0xabc", "class": "ghostty", "tags": ["terminal*"]}
@@ -732,7 +736,7 @@ class PerformFillSafetyTests(unittest.TestCase):
             mock.patch.object(autofill, "query_active_window", return_value=win),
             mock.patch.object(autofill, "save_clipboard", return_value=None),
             mock.patch.object(autofill, "restore_clipboard") as restore_mock,
-            mock.patch.object(autofill, "paste_chunk", side_effect=lambda v, t: (events.append((v, t)) or (True, "h"))),
+            mock.patch.object(autofill, "paste_chunk", side_effect=lambda v, t, **_k: (events.append((v, t)) or (True, "h"))),
             mock.patch.object(autofill.time, "sleep"),
         ):
             res = autofill.perform_fill({
@@ -759,8 +763,8 @@ class PerformFillSafetyTests(unittest.TestCase):
             mock.patch.object(autofill, "query_active_window", return_value=win),
             mock.patch.object(autofill, "save_clipboard", return_value=None),
             mock.patch.object(autofill, "restore_clipboard"),
-            mock.patch.object(autofill, "paste_chunk", side_effect=lambda v, t: (events.append(("paste", v)) or (True, "h"))),
-            mock.patch.object(autofill, "send_key_state", side_effect=lambda m, k, hold_sec=0.045: (events.append(("key", k)) or True)),
+            mock.patch.object(autofill, "paste_chunk", side_effect=lambda v, t, **_k: (events.append(("paste", v)) or (True, "h"))),
+            mock.patch.object(autofill, "send_key_state", side_effect=lambda m, k, hold_sec=0.045, **_k: (events.append(("key", k)) or True)),
             mock.patch.object(autofill.time, "sleep"),
         ):
             res = autofill.perform_fill({
@@ -855,6 +859,89 @@ def _item_doc(**login) -> str:
         "content": {"Login": dict({"username": "octo", "email": "octo@example.com", "password": "s3cr3t!"}, **login)},
         "extra_fields": [{"name": "API token", "content": {"Hidden": "tok"}}],
     }}})
+
+
+class WindowBoundDeliveryTests(unittest.TestCase):
+    """Keys carrying a secret are addressed to the confirmed window, never to "whatever has focus"."""
+
+    def _dispatches(self, **kwargs):
+        calls = []
+
+        def fake_run(cmd, **_k):
+            calls.append(cmd[2])
+            return mock.Mock(returncode=0, stdout=b"ok", stderr=b"")
+
+        with mock.patch.object(autofill.subprocess, "run", side_effect=fake_run), mock.patch.object(autofill.time, "sleep"):
+            ok = autofill.send_key_state("CTRL", "V", **kwargs)
+        return ok, calls
+
+    def test_key_events_name_the_target_window(self):
+        ok, calls = self._dispatches(window_address="0x55c18bda8bf0")
+        self.assertTrue(ok)
+        self.assertEqual(len(calls), 2)
+        for call in calls:
+            self.assertIn('window = "address:0x55c18bda8bf0"', call)
+
+        ok, calls = self._dispatches()
+        self.assertTrue(ok)
+        self.assertNotIn("window =", calls[0], "no address, no window clause")
+
+    def test_a_malformed_address_never_reaches_hyprland(self):
+        for bad in ('0x1" }) os.execute("x") --', "address:0x1", "class:firefox", "0xZZ", "1234"):
+            ok, calls = self._dispatches(window_address=bad)
+            self.assertFalse(ok, bad)
+            self.assertEqual(calls, [], bad)
+
+    def test_a_vanished_window_is_a_failed_key(self):
+        gone = mock.Mock(returncode=0, stdout=b"warning: =[C]:-1: send_key_state: window not found", stderr=b"")
+        with mock.patch.object(autofill.subprocess, "run", return_value=gone), mock.patch.object(autofill.time, "sleep"):
+            self.assertFalse(autofill.send_key_state("CTRL", "V", window_address="0xabc"))
+
+    def test_paste_is_addressed_to_the_target_and_skipped_when_focus_left_it(self):
+        keys = []
+        with (
+            mock.patch.object(autofill, "set_sensitive_clipboard", return_value=True),
+            mock.patch.object(autofill.time, "sleep"),
+            mock.patch.object(autofill, "query_active_window", return_value={"address": "0xabc"}),
+            mock.patch.object(autofill, "send_key_state", side_effect=lambda *a, **k: keys.append((a, k)) or True),
+        ):
+            ok, digest = autofill.paste_chunk("s3cr3t", False, target_address="0xabc")
+        self.assertTrue(ok)
+        self.assertEqual(keys, [(("CTRL", "V"), {"window_address": "0xabc"})])
+
+        keys.clear()
+        with (
+            mock.patch.object(autofill, "set_sensitive_clipboard", return_value=True),
+            mock.patch.object(autofill.time, "sleep"),
+            mock.patch.object(autofill, "query_active_window", return_value={"address": "0xother"}),
+            mock.patch.object(autofill, "send_key_state", side_effect=lambda *a, **k: keys.append((a, k)) or True),
+        ):
+            ok, digest = autofill.paste_chunk("s3cr3t", False, target_address="0xabc")
+        self.assertFalse(ok)
+        self.assertEqual(keys, [], "no paste key is sent once another window has focus")
+        self.assertTrue(digest, "the digest is returned so the caller takes the secret off the clipboard")
+
+    def test_focus_lost_after_the_clipboard_is_set_aborts_and_restores_the_clipboard(self):
+        win = {"address": "0xabc", "class": "discord", "tags": []}
+        other = {"address": "0xother", "class": "signal", "tags": []}
+        # In focus for the pre-step checks, gone once the secret is on the clipboard.
+        focus = iter([win, win, other, other, other])
+        restored = []
+        keys = []
+        with (
+            mock.patch.object(autofill, "fetch_field_secret", return_value=("s3cr3t!", "ready")),
+            mock.patch.object(autofill.time, "sleep"),
+            mock.patch.object(autofill, "query_active_window", side_effect=lambda: next(focus)),
+            mock.patch.object(autofill, "save_clipboard", return_value=("text/plain", b"old")),
+            mock.patch.object(autofill, "set_sensitive_clipboard", return_value=True),
+            mock.patch.object(autofill, "send_key_state", side_effect=lambda *a, **k: keys.append(a) or True),
+            mock.patch.object(autofill, "restore_clipboard", side_effect=lambda saved, h: restored.append((saved, bool(h)))),
+        ):
+            result = autofill.perform_fill({"targetAddress": "0xabc", "mode": "password", "shareId": "s", "itemId": "i", "waitMs": 40})
+        self.assertEqual(result["status"], "focus-changed")
+        self.assertEqual(keys, [], "nothing was pasted")
+        self.assertEqual(restored, [(("text/plain", b"old"), True)], "the previous clipboard replaces the secret")
+        self.assertNotIn("s3cr3t!", json.dumps(result))
 
 
 class FastFetchTests(unittest.TestCase):

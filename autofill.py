@@ -11,8 +11,10 @@ All secrets stay inside this short-lived process:
     (`CTRL+V` in GUI apps, `CTRL+SHIFT+V` in terminals) so it works reliably on
     French AZERTY and every other keyboard layout across GTK, Qt, Electron,
     XWayland and terminals.
-  - Before pasting, this script verifies the target window address is still
-    focused, then restores the previous clipboard (kept in memory only) if it
+  - Before every step this script verifies the target window address is still
+    focused, checks again once the secret is on the clipboard, and addresses
+    the paste key to that window, so a focus change cannot deliver it anywhere
+    else. It then restores the previous clipboard (kept in memory only) if it
     has not changed meanwhile.
 """
 
@@ -1255,16 +1257,29 @@ def _hyprctl_dispatch_ok(proc: subprocess.CompletedProcess) -> bool:
     combined = (out + b"\n" + err).decode("utf-8", "ignore").strip().lower()
     if combined.startswith("error:") or "invalid dispatcher" in combined:
         return False
+    # A key addressed to a window that no longer exists is reported as a warning.
+    if "window not found" in combined:
+        return False
     return True
 
 
-def send_key_state(mods: str, key: str, hold_sec: float = 0.045) -> bool:
+HYPR_ADDRESS_RE = re.compile(r"^0x[0-9a-fA-F]{1,16}$")
+
+
+def send_key_state(mods: str, key: str, hold_sec: float = 0.045, window_address: str = "") -> bool:
+    """Press and release a key. With `window_address`, Hyprland delivers it to
+    that window only, whatever has focus by then, and fails if it is gone."""
     safe_mods = re.sub(r"[^A-Za-z0-9_ ]", "", mods or "").strip()
     safe_key = re.sub(r"[^A-Za-z0-9_]", "", key or "").strip()
     if not safe_key:
         return False
-    down = f'hl.dsp.send_key_state({{ mods = "{safe_mods}", key = "{safe_key}", state = "down" }})'
-    up = f'hl.dsp.send_key_state({{ mods = "{safe_mods}", key = "{safe_key}", state = "up" }})'
+    target = ""
+    if window_address:
+        if not HYPR_ADDRESS_RE.match(window_address):
+            return False
+        target = f', window = "address:{window_address}"'
+    down = f'hl.dsp.send_key_state({{ mods = "{safe_mods}", key = "{safe_key}", state = "down"{target} }})'
+    up = f'hl.dsp.send_key_state({{ mods = "{safe_mods}", key = "{safe_key}", state = "up"{target} }})'
     down_sent = False
     up_ok = False
     try:
@@ -1423,15 +1438,26 @@ def fetch_totp_code(cli: str, share_id: str, item_id: str) -> tuple[str, str]:
     return "", "error"
 
 
-def paste_chunk(value: str, is_terminal: bool) -> tuple[bool, str]:
+def paste_chunk(value: str, is_terminal: bool, target_address: str = "") -> tuple[bool, str]:
+    """Put `value` on the clipboard and paste it into `target_address`.
+
+    The paste key is addressed to that window, so a focus change after the
+    clipboard is set cannot send the secret anywhere else. If the target lost
+    focus in the meantime nothing is pasted at all; the caller then restores
+    the clipboard, which takes the secret off it.
+    """
     if not value:
         return False, ""
     digest = hash_clipboard_bytes(value.encode("utf-8"))
     if not set_sensitive_clipboard(value):
         return False, ""
     time.sleep(0.06)
+    if target_address:
+        current = query_active_window()
+        if str(current.get("address") or "").strip() != target_address:
+            return False, digest
     mods = "CTRL SHIFT" if is_terminal else "CTRL"
-    ok = send_key_state(mods, "V")
+    ok = send_key_state(mods, "V", window_address=target_address)
     return ok, digest
 
 
@@ -1582,10 +1608,13 @@ def perform_fill(request: dict) -> dict:
             if is_browser_window(current, excluded) or is_self_window(current):
                 return {"ok": False, "status": "browser", "message": "Browser or excluded app active; autofill blocked."}
             if kind == "paste":
-                ok, chunk_hash = paste_chunk(payload, is_terminal)
+                ok, chunk_hash = paste_chunk(payload, is_terminal, target_address=target_address)
                 if chunk_hash:
                     last_hash = chunk_hash
                 if not ok:
+                    after = query_active_window()
+                    if str(after.get("address") or "").strip() != target_address:
+                        return {"ok": False, "status": "focus-changed", "message": "Focus changed during autofill."}
                     return {"ok": False, "status": "paste-failed", "message": "Could not paste into target window."}
                 # Give async Wayland/XWayland apps (Electron/Chromium/Qt) time to read the clipboard.
                 if index < len(steps) - 1:
@@ -1593,7 +1622,7 @@ def perform_fill(request: dict) -> dict:
                 else:
                     time.sleep(0.60 if is_xwayland else 0.50)
             elif kind == "key":
-                if not send_key_state("", payload):
+                if not send_key_state("", payload, window_address=target_address):
                     return {"ok": False, "status": "key-failed", "message": "Could not send key to target window."}
                 time.sleep(0.20 if is_xwayland else 0.16)
         return {"ok": True, "status": "filled", "mode": mode}

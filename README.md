@@ -6,7 +6,7 @@
 
 <p align="center">
   <img alt="Omarchy plugin" src="https://img.shields.io/badge/Omarchy-plugin-8D8D8D">
-  <img alt="Version 2.2.0" src="https://img.shields.io/badge/version-2.2.0-8D8D8D">
+  <img alt="Version 2.2.1" src="https://img.shields.io/badge/version-2.2.1-8D8D8D">
   <img alt="Passkeys" src="https://img.shields.io/badge/passkeys-FIDO2-8D8D8D">
   <img alt="2FA" src="https://img.shields.io/badge/2FA-live%20codes-8D8D8D">
   <img alt="Autofill" src="https://img.shields.io/badge/autofill-every%20app-8D8D8D">
