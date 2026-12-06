@@ -61,8 +61,12 @@ BarWidget {
     }
   }
 
-  implicitWidth: button.implicitWidth
-  implicitHeight: button.implicitHeight
+  // A top or bottom bar gives the widget one icon slot of width and the bar's
+  // thickness of height; a left or right bar (root.vertical) swaps the two.
+  // BarIconButton sizes itself that way already; pinning the cross axis to
+  // root.barSize keeps the slot flush with the bar in both orientations.
+  implicitWidth: root.vertical ? Math.max(button.implicitWidth, root.barSize) : button.implicitWidth
+  implicitHeight: root.vertical ? button.implicitHeight : Math.max(button.implicitHeight, root.barSize)
 
   onBarChanged: injectPanel()
   onSettingsChanged: injectPanel()
