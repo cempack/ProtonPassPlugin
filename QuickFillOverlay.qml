@@ -2,6 +2,7 @@ import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
 import Quickshell
+import Quickshell.Io
 import Quickshell.Wayland
 import qs.Commons
 import qs.Commons as Commons
@@ -37,8 +38,6 @@ Item {
   readonly property color border: Commons.Color.menu.border
   readonly property var borderSpec: Border.surfaceSpec("menu", "border", border, Math.max(1, Style.space(2)))
   readonly property color scrim: Commons.Color.menu.scrim
-  readonly property color selectedBackground: Commons.Color.menu.selectedBackground
-  readonly property color selectedText: Commons.Color.menu.selectedText
   readonly property color accent: Commons.Color.accent
   readonly property color urgent: Commons.Color.urgent
   readonly property color dim: Util.alpha(foreground, 0.56)
@@ -50,12 +49,6 @@ Item {
   readonly property bool isTerminal: !!(target && target.isTerminal === true)
   readonly property string targetLabel: {
     if (!canAutofill) return ""
-    if (typeof Model.detectSsoProvider === "function") {
-      var sso = String(Model.detectSsoProvider(target) || "")
-      if (sso !== "") return sso
-    } else if (target && target.ssoProvider) {
-      return String(target.ssoProvider)
-    }
     return Model.targetAppLabel(target)
   }
   readonly property string fieldBadge: target && target.field ? Model.fieldKindLabel(target.field.kind) : ""
@@ -74,16 +67,17 @@ Item {
   readonly property var ranked: Model.recentlyUsed(pass.items)
   readonly property var suggested: {
     if (searching || !target) return []
-    if (typeof Model.detectSsoProvider === "function")
-      return Model.suggestedItems(ranked, target, 4)
-    return Model.suggestedItems(ranked, String(target.appClass || ""), String(target.title || ""), 4)
+    return Model.applyAppChoice(Model.suggestedItems(ranked, target, 4), ranked, pass.appChoices, target)
   }
   readonly property var quickActions: Model.quickActionsFor(pass.email, canAutofill, debouncedQuery, fieldKind)
+  readonly property var pinned: searching ? [] : Model.pinnedItems(ranked)
+  // Suggested stays first so Enter still fills the match for the focused app.
   readonly property var listModel: {
     var base = searching
       ? Model.buildListRows([{ title: "", items: Model.searchItems(ranked, debouncedQuery) }])
       : Model.buildListRows([
           { title: "Suggested", items: suggested },
+          { title: "Pinned", items: pinned },
           { title: "Recent", items: ranked }
         ])
     if (quickActions.length === 0) return base
@@ -111,7 +105,7 @@ Item {
       }
       if (r.kind === "item") {
         itemRows.push(rows.length)
-        rows.push({ kind: "item", item: r.item, key: r.key, cursor: cursorIdx++ })
+        rows.push({ kind: "item", item: r.item, key: r.key, cursor: cursorIdx++, section: r.section })
       } else {
         rows.push(r)
       }
@@ -171,6 +165,8 @@ Item {
 
   function close() {
     opened = false
+    // A password still being generated for this overlay must not outlive it.
+    pass.generated = ""
     cardRevealed = false
     heightLive = false
     heightSettle.stop()
@@ -190,6 +186,17 @@ Item {
     close()
     if (root.shell && typeof root.shell.hide === "function")
       root.shell.hide((root.manifest && root.manifest.id) || "io.github.cempack.proton-pass")
+  }
+
+  // Signed out or pass-cli missing: Quick Fill cannot help, the bar panel can.
+  readonly property bool needsPanel: pass.needsSignIn || pass.status === "missing"
+  readonly property string blockedMessage: pass.status === "missing" ? "pass-cli is not installed"
+    : pass.needsSignIn ? "Sign in to use Quick Fill"
+    : (pass.lastError || "Loading your vaults…")
+
+  function openPanel() {
+    dismiss()
+    Quickshell.execDetached(["omarchy-shell", "-q", "io.github.cempack.proton-pass", "open"])
   }
 
   function toggle(payloadJson) {
@@ -243,14 +250,29 @@ Item {
     return Model.primaryCopyField(item) ? "↵ copy" : ""
   }
 
+  // Ctrl+P pins or unpins the selected item; the cursor follows it between
+  // sections, so pressing again undoes it.
+  function togglePin() {
+    if (blocked || !cursorItem) return
+    var updated = pass.togglePin(cursorItem)
+    if (!updated) return
+    var index = Model.cursorIndexOf(listModel, updated)
+    if (index < 0) return
+    _pendingEnter = null
+    pendingEnterExpiry.stop()
+    cursor = index
+    if (index === 0) listView.positionViewAtBeginning()
+    else listView.positionViewAtIndex(listModel.items[index], ListView.Contain)
+  }
+
   function sendPillStatus(tone, text, durationMs) {
     var payload = JSON.stringify({ tone: String(tone || "success"), text: String(text || ""), durationMs: Number(durationMs || 0) })
     Quickshell.execDetached(["omarchy-shell", "-q", "io.github.cempack.proton-pass.autofill", "flash", payload])
   }
 
   function triggerTotpHandoff(capturedTarget, item) {
-    if (!capturedTarget || !capturedTarget.eligible || !item || item.hasTotp !== true) return
-    var payload = JSON.stringify({ target: capturedTarget, item: item })
+    if (!capturedTarget || !capturedTarget.eligible || !item || item.hasTotp !== true || item.hasPasskey === true) return
+    var payload = Model.handoffPayload(capturedTarget, item)
     Quickshell.execDetached(["omarchy-shell", "-q", "io.github.cempack.proton-pass.autofill", "handoffTotp", payload])
   }
 
@@ -282,7 +304,7 @@ Item {
     }
     var capturedTarget = target
     if (pass.filling) return
-    if ((fillMode === "password" || fillMode === "login") && chosen.hasTotp === true) {
+    if (Model.wantsTotpHandoff(chosen, fillMode)) {
       _pendingHandoffTarget = capturedTarget
       _pendingHandoffItem = chosen
     } else {
@@ -377,14 +399,6 @@ Item {
       return
     }
     executeEnter(ctrl, shift, alt)
-  }
-
-  function activateCurrent() {
-    if (cursorAction) {
-      runQuickAction(cursorAction)
-      return
-    }
-    activatePrimary(cursorItem)
   }
 
   onListModelChanged: {
@@ -553,7 +567,7 @@ Item {
     BorderSurface {
       id: card
       readonly property int desiredListHeight: {
-        if (root.blocked) return Style.space(96)
+        if (root.blocked) return Style.space(root.needsPanel ? 116 : 96)
         if (listView.count === 0) return Style.space(92)
         return Math.min(Style.space(320), Math.max(Style.space(92), listView.contentHeight + Style.space(4)))
       }
@@ -618,13 +632,16 @@ Item {
             // Keep keyboard focus locked on the search input.
             root.moveCursor(event.key === Qt.Key_Backtab || shift ? -1 : 1)
           } else if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter) {
-            root.submitEnter(ctrl, shift, alt)
+            if (root.blocked && root.needsPanel) root.openPanel()
+            else root.submitEnter(ctrl, shift, alt)
           } else if (ctrl && !alt && event.key === Qt.Key_E) {
             root.fillMyEmail()
           } else if (ctrl && !alt && event.key === Qt.Key_A) {
             root.createAndFillAlias()
           } else if (ctrl && !alt && event.key === Qt.Key_G) {
             root.generateAndFill()
+          } else if (ctrl && !alt && !shift && event.key === Qt.Key_P) {
+            root.togglePin()
           } else if (ctrl && !alt && event.key === Qt.Key_C) {
             if (root.cursorItem) {
               if (Model.canonicalItemType(root.cursorItem.itemType) === "alias" && String(root.cursorItem.email || "") !== "")
@@ -655,6 +672,8 @@ Item {
         RowLayout {
           id: topBar
           Layout.fillWidth: true
+          // A nested layout fills height by default and would take the list's room.
+          Layout.fillHeight: false
           implicitHeight: Math.max(Style.space(32), Style.font.heading + Style.space(8))
           spacing: Style.spacing.lg
 
@@ -752,14 +771,23 @@ Item {
           Text {
             Layout.fillWidth: true
             horizontalAlignment: Text.AlignHCenter
-            text: pass.status === "missing" ? "pass-cli is not installed"
-              : pass.needsSignIn ? "Sign in from the Proton Pass bar icon"
-              : (pass.lastError || "Loading vaults…")
+            text: root.blockedMessage
             textFormat: Text.PlainText
-            color: root.dim
+            color: root.needsPanel ? root.foreground : root.dim
             wrapMode: Text.WordWrap
             font.family: root.fontFamily
             font.pixelSize: Style.font.body
+          }
+          Button {
+            Layout.alignment: Qt.AlignHCenter
+            visible: root.needsPanel
+            text: pass.status === "missing" ? "Open the panel" : "Sign in"
+            iconText: pass.status === "missing" ? "" : "󰍂"
+            selected: true
+            bordered: true
+            foreground: root.foreground
+            fontFamily: root.fontFamily
+            onClicked: root.openPanel()
           }
           Item { Layout.fillHeight: true }
         }
@@ -865,7 +893,6 @@ Item {
                       color: root.foreground
                       font.family: root.fontFamily
                       font.pixelSize: Style.font.body
-                      font.bold: actRow.hasCursor
                       elide: Text.ElideRight
                     }
                     Text {
@@ -901,6 +928,7 @@ Item {
                 item: rowLoader.modelData.item
                 active: root.opened
                 multiVault: root.multiVault
+                pinMark: rowLoader.modelData.section !== "Pinned"
                 hasCursor: root.cursor === cursorIndex
                 code: item && item.hasTotp ? Model.liveCode(pass.liveCodes, item, pass.now) : null
                 hint: root.rowHint(item)
@@ -937,6 +965,7 @@ Item {
         RowLayout {
           id: footerBar
           Layout.fillWidth: true
+          Layout.fillHeight: false
           implicitHeight: Style.space(20)
           spacing: Style.space(12)
 
@@ -957,7 +986,9 @@ Item {
             spacing: Style.space(14)
 
             Repeater {
-              model: root.canAutofill
+              model: root.blocked
+                ? (root.needsPanel ? [["↵", pass.needsSignIn ? "sign in" : "open the panel"], ["Esc", "close"]] : [["Esc", "close"]])
+                : root.canAutofill
                 ? (root.isTerminal
                     ? [["↵", "fill"], ["^E", "email"], ["^A", "alias"], ["^G", "pass"]]
                     : [["↵", "fill"], ["⇧↵", "login"], ["^A", "alias"], ["^E", "email"]])

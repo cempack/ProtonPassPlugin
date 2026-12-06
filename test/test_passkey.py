@@ -12,6 +12,7 @@ import tempfile
 import threading
 import time
 import unittest
+import unittest.mock
 
 import msgpack
 from cryptography.hazmat.primitives import hashes, serialization
@@ -415,6 +416,384 @@ class UhidProtocolTest(unittest.TestCase):
                 self.assertEqual(box[0]["action"], "approve")
             finally:
                 broker.stop()
+
+    def test_refresh_action_rebuilds_index_without_answering_a_prompt(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            sock_path = os.path.join(td, "fido2.sock")
+            refreshed = threading.Event()
+            broker = passkey_uhid.UserConfirmationBroker(sock_path, on_refresh=refreshed.set)
+            broker.start()
+            try:
+                ev = threading.Event()
+                box: list = []
+                # A single pending prompt accepts id-less replies; refresh must not be one.
+                broker._pending["req123"] = (ev, box)
+                self.assertEqual(passkey_uhid.send_refresh(sock_path), 0)
+                self.assertTrue(refreshed.wait(timeout=1.0))
+                self.assertFalse(ev.is_set())
+                self.assertEqual(box, [])
+            finally:
+                broker.stop()
+
+    def test_refresh_is_silent_when_no_daemon_is_running(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            self.assertEqual(passkey_uhid.send_refresh(os.path.join(td, "missing.sock")), 0)
+            stale = os.path.join(td, "stale.sock")
+            import socket as _socket
+            srv = _socket.socket(_socket.AF_UNIX, _socket.SOCK_STREAM)
+            srv.bind(stale)
+            srv.close()
+            self.assertEqual(passkey_uhid.send_refresh(stale), 0, "a dead socket file is not an error")
+
+    def test_client_commands_route_before_the_daemon(self) -> None:
+        calls: list = []
+        with unittest.mock.patch.object(passkey_uhid, "send_refresh", lambda: calls.append("refresh") or 0), \
+                unittest.mock.patch.object(passkey_uhid, "send_reply", lambda payload: calls.append(payload) or 0), \
+                unittest.mock.patch.object(passkey_uhid, "run_daemon", lambda *a: calls.append("daemon") or 0):
+            self.assertEqual(passkey_uhid.client_command(["--refresh"]), 0)
+            self.assertEqual(passkey_uhid.client_command(["--reply", '{"id":"x"}']), 0)
+            self.assertIsNone(passkey_uhid.client_command(["--session-dir", "/tmp/x"]))
+            self.assertIsNone(passkey_uhid.client_command([]))
+            self.assertEqual(passkey_uhid.main(["--refresh"]), 0)
+            self.assertEqual(passkey_uhid.main([]), 0)
+        self.assertEqual(calls, ["refresh", '{"id":"x"}', "refresh", "daemon"])
+
+    def test_reinit_on_busy_channel_cancels_the_pending_request(self) -> None:
+        pk_dict, _, cred_id = _make_proton_es256_passkey("login.microsoft.com")
+        meta = passkey_store.PasskeyMeta(
+            share_id="s1", item_id="i1", title="Epitech", rp_id="login.microsoft.com",
+            rp_name="Microsoft", credential_id=cred_id, user_handle=b"u",
+            user_name="a@b.c", user_display_name="A", algorithm=-7,
+        )
+        entered = threading.Event()
+        cancelled = threading.Event()
+
+        def blocking_confirm(_rp_id, _matches, cancel_ev, **_kw):
+            entered.set()
+            if cancel_ev.wait(timeout=2.0):
+                cancelled.set()
+            return passkey_uhid.ConfirmResult(approved=False, cancelled=cancel_ev.is_set())
+
+        sent: list[bytes] = []
+        auth = passkey_uhid.VirtualAuthenticator(_FakeStore([(meta, pk_dict)]), blocking_confirm, sent.append)
+        cid = self._init_channel(auth, sent)
+        req = bytes([passkey_uhid.CTAP2_GET_ASSERTION]) + cbor.encode({1: "login.microsoft.com", 2: hashlib.sha256(b"x").digest()})
+        for pkt in passkey_uhid.encode_ctaphid_packets(cid, passkey_uhid.CMD_CBOR, req):
+            auth.handle_packet(pkt)
+        self.assertTrue(entered.wait(timeout=1.0))
+        for pkt in passkey_uhid.encode_ctaphid_packets(cid, passkey_uhid.CMD_INIT, os.urandom(8)):
+            auth.handle_packet(pkt)
+        self.assertTrue(cancelled.wait(timeout=1.0))
+
+
+class AllowListMissTest(unittest.TestCase):
+    """A site that names other passkeys gets silence on the wire and a hint in the bar."""
+
+    def _request(self, allow_ids, entries):
+        notes: list[tuple[str, dict]] = []
+        sent: list[bytes] = []
+        auth = passkey_uhid.VirtualAuthenticator(
+            _FakeStore(entries),
+            lambda *_a, **_k: self.fail("no prompt without a match"),
+            sent.append,
+            notify_fn=lambda method, payload: notes.append((method, payload)),
+        )
+        cancel = threading.Event()
+        params = {1: "login.microsoft.com", 2: hashlib.sha256(b"x").digest(), 5: {"up": True}}
+        if allow_ids is not None:
+            params[3] = [{"type": "public-key", "id": cid} for cid in allow_ids]
+        box = []
+        worker = threading.Thread(
+            target=lambda: box.append(auth._ctap2_get_assertion(cbor.encode(params), cancel, [0]))
+        )
+        worker.start()
+        time.sleep(0.15)
+        self.assertTrue(worker.is_alive(), "the request stays pending instead of answering NO_CREDENTIALS")
+        cancel.set()
+        worker.join(timeout=2.0)
+        return box[0], notes
+
+    def _entry(self):
+        pk_dict, _, cred_id = _make_proton_es256_passkey("login.microsoft.com")
+        meta = passkey_store.PasskeyMeta(
+            share_id="s", item_id="i", title="Work", rp_id="login.microsoft.com", rp_name="Microsoft",
+            credential_id=cred_id, user_handle=b"u", user_name="a@b.c", user_display_name="", algorithm=-7,
+        )
+        return meta, pk_dict
+
+    def test_other_passkeys_for_a_site_we_know_are_explained_once(self):
+        result, notes = self._request([b"someone-else-1", b"someone-else-2"], [self._entry()])
+        self.assertEqual(result, (passkey_uhid.CTAP2_ERR_KEEPALIVE_CANCEL, None))
+        self.assertEqual([method for method, _ in notes], ["flash"])
+        self.assertEqual(notes[0][1]["tone"], "info")
+        self.assertNotIn("a@b.c", json.dumps(notes), "the hint names no account")
+
+    def test_sites_we_hold_nothing_for_stay_completely_silent(self):
+        result, notes = self._request([b"someone-else-1"], [])
+        self.assertEqual(result, (passkey_uhid.CTAP2_ERR_KEEPALIVE_CANCEL, None))
+        self.assertEqual(notes, [])
+
+
+class _ScriptedStore(passkey_store.ProtonPasskeyStore):
+    """ProtonPasskeyStore with pass-cli replaced by scripted JSON documents."""
+
+    def __init__(self, vaults, items_by_share, **kwargs):
+        super().__init__(**kwargs)
+        self.vaults = vaults
+        self.items_by_share = items_by_share
+        self.calls: list[list[str]] = []
+        self.gate: threading.Event | None = None
+        self.listing = threading.Event()
+
+    def _run_cli(self, args, timeout=25.0):
+        self.calls.append(list(args))
+        if args[:2] == ["vault", "list"]:
+            return self.vaults
+        if args[:2] == ["item", "list"]:
+            self.listing.set()
+            if self.gate is not None:
+                self.gate.wait(timeout=5.0)
+            share = next(a.split("=", 1)[1] for a in args if a.startswith("--share-id="))
+            return self.items_by_share.get(share)
+        return None
+
+    def list_calls(self) -> int:
+        return sum(1 for call in self.calls if call[:2] == ["item", "list"])
+
+
+def _login_with_passkey(item_id: str, title: str, pk_dict: dict) -> dict:
+    return {"id": item_id, "content": {"title": title, "content": {"Login": {"passkeys": [pk_dict]}}}}
+
+
+class PasskeyIndexTest(unittest.TestCase):
+    def _store(self, **kwargs) -> _ScriptedStore:
+        pk, _, _ = _make_proton_es256_passkey("github.com")
+        return _ScriptedStore(
+            {"vaults": [{"share_id": "-dash-share"}, {"share_id": "s2"}]},
+            {"-dash-share": {"items": [_login_with_passkey("-dash-item", "GitHub", pk)]}, "s2": {"items": []}},
+            **kwargs,
+        )
+
+    def test_listing_is_scoped_to_active_logins_and_dash_safe(self) -> None:
+        store = self._store()
+        entries = store.refresh_index(force=True)
+        self.assertEqual([(e.share_id, e.item_id, e.rp_id) for e in entries], [("-dash-share", "-dash-item", "github.com")])
+        listing = next(call for call in store.calls if call[:2] == ["item", "list"])
+        self.assertIn("--share-id=-dash-share", listing)
+        self.assertNotIn("--share-id", listing, "a dash-prefixed id must be joined to its flag")
+        self.assertEqual(listing[listing.index("--filter-state") + 1], "active", "trashed items never sign in")
+        self.assertEqual(listing[listing.index("--filter-type") + 1], "login")
+
+        store.calls.clear()
+        store.load_for_signing(entries[0])
+        self.assertEqual(store.calls[0][:4], ["item", "view", "--share-id=-dash-share", "--item-id=-dash-item"])
+
+    def test_empty_index_is_cached_instead_of_relisting(self) -> None:
+        store = _ScriptedStore({"vaults": [{"share_id": "s1"}]}, {"s1": {"items": []}})
+        self.assertEqual(store.find_matches("github.com"), [])
+        self.assertEqual(store.find_matches("example.org"), [])
+        self.assertEqual(store.list_calls(), 1, "a vault without passkeys is listed once per TTL")
+
+    def test_failed_vault_keeps_its_known_passkeys(self) -> None:
+        store = self._store()
+        self.assertEqual(len(store.refresh_index(force=True)), 1)
+        store.items_by_share["-dash-share"] = None
+        self.assertEqual(len(store.refresh_index(force=True)), 1, "a vault that fails to list keeps its entries")
+        store.vaults = None
+        self.assertEqual(len(store.refresh_index(force=True)), 1, "a failed vault listing keeps the whole index")
+        store.vaults = {"vaults": [{"share_id": "s2"}]}
+        self.assertEqual(store.refresh_index(force=True), [], "a vault that is gone drops its entries")
+
+    def test_new_passkey_is_visible_right_after_a_forced_refresh(self) -> None:
+        store = self._store()
+        self.assertEqual(store.find_matches("login.microsoft.com"), [])
+        pk, _, _ = _make_proton_es256_passkey("login.microsoft.com")
+        store.items_by_share["s2"] = {"items": [_login_with_passkey("i2", "Work", pk)]}
+        self.assertEqual(store.refresh_index(force=False)[0].rp_id, "github.com", "the TTL still serves the old index")
+        store.refresh_index(force=True)
+        self.assertEqual([m.title for m in store.find_matches("login.microsoft.com")], ["Work"])
+
+    def test_readers_are_not_blocked_and_refreshes_coalesce(self) -> None:
+        store = self._store()
+        store.refresh_index(force=True)
+        baseline = store.list_calls()
+        store.gate = threading.Event()
+        store.listing.clear()
+
+        first = threading.Thread(target=lambda: store.refresh_index(force=True))
+        first.start()
+        self.assertTrue(store.listing.wait(timeout=2.0))
+        # A sign-in during the rebuild is answered from the current index at once.
+        started = time.monotonic()
+        self.assertEqual(len(store.find_matches("github.com")), 1)
+        self.assertLess(time.monotonic() - started, 1.0)
+
+        # Two more forced requests arrive mid-rebuild: together they cost one extra pass.
+        waiters = [threading.Thread(target=lambda: store.refresh_index(force=True)) for _ in range(2)]
+        for waiter in waiters:
+            waiter.start()
+        time.sleep(0.1)
+        store.gate.set()
+        for thread in [first, *waiters]:
+            thread.join(timeout=5.0)
+            self.assertFalse(thread.is_alive())
+        self.assertEqual(store.list_calls() - baseline, 4, "two vaults listed twice: the rebuild plus one catch-up pass")
+
+    def test_index_never_holds_key_material(self) -> None:
+        store = self._store()
+        entry = store.refresh_index(force=True)[0]
+        fields = {f.name for f in passkey_store.dataclasses.fields(entry)}
+        self.assertFalse(fields & {"private_bytes", "content", "key"})
+        self.assertNotIn("content", entry.to_ui_dict())
+
+
+class FingerprintStatusTest(unittest.TestCase):
+    def _confirm(self, outputs: list[tuple[int, str]]) -> tuple[passkey_uhid.ConfirmResult, list[tuple[str, dict]]]:
+        notes: list[tuple[str, dict]] = []
+        runs = iter(outputs)
+
+        class FakeProc:
+            def __init__(self, *_a, **_k) -> None:
+                self.returncode, self._out = next(runs)
+
+            def communicate(self, timeout=None):
+                return self._out, ""
+
+            def poll(self):
+                return self.returncode
+
+            def terminate(self) -> None:
+                pass
+
+        with tempfile.TemporaryDirectory() as td, \
+                unittest.mock.patch.object(passkey_uhid, "has_enrolled_fingerprint", lambda: True), \
+                unittest.mock.patch.object(passkey_uhid.subprocess, "Popen", FakeProc), \
+                unittest.mock.patch.object(passkey_uhid.time, "sleep", lambda _s: None), \
+                unittest.mock.patch.object(passkey_uhid, "_notify_omarchy_shell", lambda method, payload=None: notes.append((method, payload or {}))):
+            broker = passkey_uhid.UserConfirmationBroker(os.path.join(td, "fp.sock"))
+            result = broker.confirm("github.com", [], threading.Event(), timeout_s=0.4)
+        return result, notes
+
+    def test_exhausted_attempts_tell_the_bar_to_stop_waiting(self) -> None:
+        result, notes = self._confirm([(1, "verify-no-match"), (1, "verify-no-match"), (1, "verify-no-match")])
+        self.assertFalse(result.approved)
+        statuses = [payload for method, payload in notes if method == "passkeyStatus"]
+        self.assertEqual([s["status"] for s in statuses], ["No match — try again", "No match — try again", "Fingerprint not recognised"])
+        self.assertNotIn("fingerprint", statuses[0], "a retry keeps the reader waiting")
+        self.assertIs(statuses[-1]["fingerprint"], False)
+
+    def test_reader_error_stops_the_pulse_and_keeps_the_prompt_open(self) -> None:
+        result, notes = self._confirm([(1, "verify-disconnected")])
+        self.assertFalse(result.approved)
+        self.assertFalse(result.cancelled)
+        statuses = [payload for method, payload in notes if method == "passkeyStatus"]
+        self.assertEqual(statuses, [{"id": statuses[0]["id"], "status": "Fingerprint unavailable", "fingerprint": False}])
+        self.assertEqual(notes[0][0], "passkeyPrompt")
+        self.assertEqual(notes[-1][0], "passkeyClear")
+
+    def test_match_approves_without_an_ended_status(self) -> None:
+        result, notes = self._confirm([(0, "verify-match")])
+        self.assertTrue(result.approved)
+        self.assertEqual([method for method, _ in notes], ["passkeyPrompt", "passkeyClear"])
+
+
+class AccountSelectionTest(unittest.TestCase):
+    """The bar can switch account before a fingerprint touch or a click approves."""
+
+    def setUp(self) -> None:
+        self.metas = [
+            passkey_store.PasskeyMeta(
+                share_id="s", item_id=f"i{n}", title=f"Account {n}", rp_id="github.com", rp_name="GitHub",
+                credential_id=bytes([n]) * 16, user_handle=b"u", user_name=f"user{n}@example.com",
+                user_display_name="", algorithm=-7,
+            )
+            for n in (1, 2, 3)
+        ]
+
+    @staticmethod
+    def _b64(raw: bytes) -> str:
+        return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+
+    def _run(self, script, *, fingerprint: bool) -> passkey_uhid.ConfirmResult:
+        """Run confirm(); `script(broker, req_id, touch)` plays the bar's part."""
+        notes: list[tuple[str, dict]] = []
+        prompted = threading.Event()
+        touch = threading.Event()
+
+        def notify(method, payload=None):
+            notes.append((method, payload or {}))
+            if method == "passkeyPrompt":
+                prompted.set()
+
+        class FakeProc:
+            returncode = 0
+
+            def __init__(self, *_a, **_k) -> None:
+                pass
+
+            def communicate(self, timeout=None):
+                touch.wait(timeout=3.0)
+                return ("verify-match" if touch.is_set() else ""), ""
+
+            def poll(self):
+                return 0 if touch.is_set() else None
+
+            def terminate(self) -> None:
+                touch.set()
+
+        box: list[passkey_uhid.ConfirmResult] = []
+        with tempfile.TemporaryDirectory() as td, \
+                unittest.mock.patch.object(passkey_uhid, "has_enrolled_fingerprint", lambda: fingerprint), \
+                unittest.mock.patch.object(passkey_uhid.subprocess, "Popen", FakeProc), \
+                unittest.mock.patch.object(passkey_uhid, "_notify_omarchy_shell", notify):
+            broker = passkey_uhid.UserConfirmationBroker(os.path.join(td, "sel.sock"))
+            worker = threading.Thread(
+                target=lambda: box.append(broker.confirm("github.com", self.metas, threading.Event(), timeout_s=3.0))
+            )
+            worker.start()
+            self.assertTrue(prompted.wait(timeout=2.0))
+            prompt = notes[0][1]
+            self.assertIs(prompt["selectable"], True)
+            script(broker, prompt["id"], touch)
+            worker.join(timeout=4.0)
+            self.assertFalse(worker.is_alive())
+        return box[0]
+
+    def test_fingerprint_signs_in_with_the_account_the_bar_shows(self) -> None:
+        def script(broker, req_id, touch):
+            broker._deliver({"id": req_id, "action": "select", "credentialId": self._b64(self.metas[2].credential_id)})
+            time.sleep(0.15)
+            touch.set()
+
+        result = self._run(script, fingerprint=True)
+        self.assertTrue(result.approved)
+        self.assertEqual(result.credential_id, self.metas[2].credential_id)
+
+    def test_fingerprint_without_a_selection_uses_the_first_account(self) -> None:
+        result = self._run(lambda _broker, _req_id, touch: touch.set(), fingerprint=True)
+        self.assertTrue(result.approved)
+        self.assertEqual(result.credential_id, self.metas[0].credential_id)
+
+    def test_select_never_approves_and_unknown_ids_are_ignored(self) -> None:
+        def script(broker, req_id, _touch):
+            broker._deliver({"id": req_id, "action": "select", "credentialId": self._b64(self.metas[1].credential_id)})
+            broker._deliver({"id": req_id, "action": "select", "credentialId": self._b64(b"not-one-of-ours")})
+            broker._deliver({"id": req_id, "action": "select", "credentialId": "%%%"})
+            time.sleep(0.2)
+            broker._deliver({"id": req_id, "action": "approve"})
+
+        result = self._run(script, fingerprint=False)
+        self.assertTrue(result.approved)
+        self.assertEqual(result.credential_id, self.metas[1].credential_id, "approve without an id keeps the selection")
+
+    def test_dismiss_after_a_selection_still_denies(self) -> None:
+        def script(broker, req_id, _touch):
+            broker._deliver({"id": req_id, "action": "select", "credentialId": self._b64(self.metas[1].credential_id)})
+            broker._deliver({"id": req_id, "action": "cancel"})
+
+        result = self._run(script, fingerprint=False)
+        self.assertFalse(result.approved)
+        self.assertFalse(result.cancelled)
 
 
 if __name__ == "__main__":

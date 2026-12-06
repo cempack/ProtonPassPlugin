@@ -136,6 +136,48 @@ class SanitizeTests(unittest.TestCase):
         for secret in ("PASSWORD-SECRET", "TOTPSECRETSEED", "NOTE-SECRET", "FIELD-SECRET", "totp_uri", "password"):
             self.assertNotIn(secret, text)
 
+    def test_passkeys_reduce_to_count_and_domains_only(self) -> None:
+        raw = _secret_login()
+        raw["content"]["content"]["Login"]["passkeys"] = [
+            {
+                "key_id": "KEY-ID-SECRET",
+                "rp_id": "GitHub.com",
+                "domain": "github.com",
+                "rp_name": "GitHub",
+                "user_name": "octo-handle",
+                "credential_id": [1, 2, 3],
+                "user_handle": [4, 5, 6],
+                "content": [222, 173, 190, 239],
+            },
+            {"domain": "github.com", "content": [1]},
+            {"rp_id": "login.microsoft.com", "content": [2]},
+            {"rp_id": "bad domain\x1b[31m", "content": [3]},
+            "not-a-passkey",
+        ]
+        clean = fetch.sanitize_item(raw, "Personal")
+        self.assertTrue(clean["has_passkey"])
+        self.assertEqual(clean["passkey_count"], 4)
+        self.assertEqual(clean["passkey_domains"], ["github.com", "login.microsoft.com"])
+        text = json.dumps(clean)
+        for secret in ("KEY-ID-SECRET", "octo-handle", "credential_id", "user_handle", "222", "content"):
+            self.assertNotIn(secret, text)
+
+    def test_logins_without_passkeys_carry_no_passkey_keys(self) -> None:
+        clean = fetch.sanitize_item(_secret_login(), "Personal")
+        for key in ("has_passkey", "passkey_count", "passkey_domains"):
+            self.assertNotIn(key, clean)
+        listing_only = fetch.sanitize_item({"id": "x", "title": "T", "item_type": "login", "passkeys": "nope"}, "V")
+        self.assertNotIn("has_passkey", listing_only)
+
+    def test_passkey_domain_list_is_bounded(self) -> None:
+        raw = _secret_login()
+        raw["content"]["content"]["Login"]["passkeys"] = [
+            {"rp_id": f"site{i}.example", "content": [i]} for i in range(40)
+        ]
+        clean = fetch.sanitize_item(raw, "Personal")
+        self.assertEqual(clean["passkey_count"], 40)
+        self.assertEqual(len(clean["passkey_domains"]), fetch.MAX_PASSKEY_DOMAINS)
+
     def test_type_comes_from_the_content_tag(self) -> None:
         for tag, kind in fetch.CONTENT_TAGS.items():
             raw = {"id": "x", "content": {"title": "t", "content": {tag: {"number": "4111111111111111"}}}}

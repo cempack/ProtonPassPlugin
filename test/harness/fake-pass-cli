@@ -1,0 +1,34 @@
+#!/bin/bash
+# Fake pass-cli for the UI harness: fixed, fake data only.
+item=""
+for arg in "$@"; do
+  case $arg in --item-id=*) item=${arg#--item-id=} ;; esac
+done
+
+case "$1 $2" in
+  "item view")
+    if [[ "$3" == pass://* ]]; then printf 'Tr0ub4dor&3x'; exit 0; fi
+    case $item in
+      item8) cat <<'JSON'
+{"item":{"id":"item8","share_id":"share1","content":{"title":"Home Wi-Fi","note":"Router is behind the TV.","content":{"Wifi":{"ssid":"Maison-5G","security":"WPA2","password":"correct-horse-battery-staple","sections":[]}},"extra_fields":[]}}}
+JSON
+        ;;
+      item10) cat <<'JSON'
+{"item":{"id":"item10","share_id":"share1","content":{"title":"Visa","note":"","content":{"CreditCard":{"cardholder_name":"A. Example","number":"4111111111111111","expiration_date":"2029-08","verification_number":"123","pin":"0000"}},"extra_fields":[]}}}
+JSON
+        ;;
+      item12) cat <<'JSON'
+{"item":{"id":"item12","share_id":"share1","content":{"title":"Recovery codes","note":"1111-2222\n3333-4444\n5555-6666\nKeep these somewhere safe; each code works once.","content":{"Note":{}},"extra_fields":[]}}}
+JSON
+        ;;
+      *) cat <<'JSON'
+{"item":{"id":"item1","share_id":"share1","content":{"title":"GitHub","note":"","content":{"Login":{"username":"octocat","email":"octo@example.com","password":"Tr0ub4dor&3x","urls":["https://github.com"],"totp_uri":"otpauth://totp/x?secret=JBSWY3DPEHPK3PXP","passkeys":[{"rp_id":"github.com","domain":"github.com","user_name":"octocat","content":[1,2,3]},{"rp_id":"login.microsoft.com","user_name":"","content":[1]}]}},"extra_fields":[{"name":"Recovery email","content":{"Text":"backup@example.com"}},{"name":"API token","content":{"Hidden":"ghp_FAKEFAKEFAKE"}}]}}}
+JSON
+        ;;
+    esac
+    ;;
+  "item totp") echo '{"totp":"123456"}' ;;
+  "password generate")
+    if [[ $3 == passphrase ]]; then echo '{"password":"Orbit-Maple7-Canyon-Velvet-Quartz"}'; else echo '{"password":"v9$Kq2!mZx7#Lp4@Wd8^"}'; fi ;;
+  *) echo "{}" ;;
+esac

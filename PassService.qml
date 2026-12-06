@@ -7,7 +7,9 @@ import "Model.js" as Model
 // Talks to pass-cli for one panel instance: item list + cache, sign-in, copying,
 // the item inspector, live 2FA codes, the password generator and login creation.
 // Secrets only pass through pass-cli | wl-copy pipes or the open inspector; the
-// on-disk cache holds metadata only.
+// on-disk cache holds metadata only. The bar panel, the Quick Fill overlay and
+// the floating bar each own an instance; they meet in that cache, which also
+// carries pins and the clipboard-clear deadline between them.
 Item {
   id: root
   visible: false
@@ -35,7 +37,6 @@ Item {
   // ── Live 2FA codes for list rows: { "<shareId>/<itemId>": { code, period, expires } }
   property var liveCodes: ({})
   property double now: Date.now()
-  readonly property bool liveTotpRunning: totpFeed.running
 
   // ── Generator ───────────────────────────────────────────────────────────────
   property string generated: ""
@@ -45,6 +46,11 @@ Item {
   property string notice: ""
   property string noticeTone: "info"  // info | success | error
   readonly property bool copying: copyJob.running || clipboardJob.running
+
+  // ── Clipboard auto-clear ────────────────────────────────────────────────────
+  // When the copied secret will be wiped (ms since epoch); 0 while nothing is pending.
+  property double clipboardClearAt: 0
+  readonly property int clipboardSecondsLeft: Model.clipboardSecondsLeft(clipboardClearAt, now)
   readonly property bool creating: createJob.running || createGenerateJob.running || _pendingCreate !== null
   readonly property bool creatingAlias: aliasJob.running
   readonly property bool filling: autofillJob.running
@@ -90,6 +96,11 @@ Item {
   property string _lastCacheText: ""
   property bool _liveTotpWanted: false
   property string _liveTotpShares: ""
+  property double _clipboardSetAt: 0
+  // The account last filled into each app, so it is offered first next time.
+  property var appChoices: ({})
+  property bool _fetchForced: false
+  property string _fetchPasskeys: ""
 
   function setting(name, fallback) {
     var value = settings ? settings[name] : undefined
@@ -187,6 +198,8 @@ Item {
       refreshing = true
     }
     lastError = ""
+    _fetchForced = force === true && silent !== true
+    _fetchPasskeys = Model.passkeySignature(items)
     _peerRefreshingAt = Date.now()
     writeCache(_peerRefreshingAt)
     fetchJob.run(["python3", pluginFile("fetch.py"), passCli])
@@ -228,12 +241,23 @@ Item {
     fetchWarning = fetchWarningMetadata ? String(fetchWarningMetadata.message || "") : ""
     applyReady()
     writeCache(0)
+    // A passkey created, removed or edited since the last sync (or an explicit
+    // sync) reaches the virtual authenticator now instead of after its own TTL.
+    if (_fetchForced || Model.passkeySignature(items) !== _fetchPasskeys) refreshPasskeyIndex()
+    _fetchForced = false
+  }
+
+  // Asks the FIDO2 daemon to rebuild its index. Exits quietly when it is not installed.
+  function refreshPasskeyIndex() {
+    Quickshell.execDetached(["timeout", "10s", "python3", pluginFile("passkey_uhid.py"), "--refresh"])
   }
 
   function applyCache(raw) {
     var parsed = Model.parseCache(raw)
     _peerRefreshingAt = parsed.refreshingAt || 0
     _cacheHydrated = true
+    adoptClipboardState(parsed.clipboard)
+    appChoices = Model.mergeAppChoices(appChoices, parsed.appChoices)
     if (parsed.ok && parsed.fetchedAt >= fetchedAt) {
       var wasNewer = parsed.fetchedAt > fetchedAt
       email = parsed.email || email
@@ -268,12 +292,20 @@ Item {
     if (!_dirReady) return
     if (!_cacheHydrated && items.length === 0 && fetchedAt === 0 && !(refreshingAt > 0)) return
     var started = Number(refreshingAt || 0)
-    var text = JSON.stringify(Model.serializeCache(email, fetchedAt, items, isFinite(started) ? started : 0, fetchWarningMetadata)) + "\n"
+    var text = JSON.stringify(Model.serializeCache(email, fetchedAt, items, isFinite(started) ? started : 0,
+      fetchWarningMetadata, { clearAt: clipboardClearAt, setAt: _clipboardSetAt }, appChoices)) + "\n"
     if (text === _lastCacheText) return
     _lastCacheText = text
     _writingCache = true
     cacheFile.setText(text)
     Qt.callLater(function() { root._writingCache = false })
+  }
+
+  // Writes local state (usage, pins, clipboard deadline) for the other instances
+  // without dropping a refresh marker that this or another instance holds.
+  function shareState() {
+    cacheWriteTimer.stop()
+    writeCache(fetchJob.running || isPeerRefreshing() ? _peerRefreshingAt : 0)
   }
 
   function findItem(item) {
@@ -300,6 +332,18 @@ Item {
   function touchItem(item) {
     var current = findItem(item)
     if (current) replaceItem(Model.withChanges(current, { lastUsedAt: Date.now() }))
+  }
+
+  // Pins are local to this machine: they live in the metadata cache, survive
+  // syncs, and reach the other instances as soon as they are toggled.
+  // Returns the updated item, or null when it is no longer in the list.
+  function togglePin(item) {
+    var current = findItem(item)
+    if (!current) return null
+    var updated = Model.withChanges(current, { pinned: current.pinned !== true, pinChangedAt: Date.now() })
+    replaceItem(updated)
+    shareState()
+    return updated
   }
 
   // ── Sign-in ─────────────────────────────────────────────────────────────────
@@ -347,16 +391,20 @@ Item {
 
   // ── Clipboard ───────────────────────────────────────────────────────────────
 
-  // Copies one field straight from pass-cli to wl-copy; the secret never enters QML.
-  // --sensitive marks the selection so Omarchy's clipboard history never records it.
+  // Copies one field without the secret ever entering QML: autofill.py reads the
+  // item from pass-cli and hands the field to wl-copy --sensitive (so Omarchy's
+  // clipboard history never records it). The request on stdin names the item only.
   function copyField(item, field, label) {
-    var uri = Model.passUri(item, field || "password")
-    if (uri === "" || copying) return
+    if (!item || !item.shareId || !item.id || copying) return
     touchItem(item)
     clearNotice()
     copyJob.label = label || Model.fieldLabel(field)
-    copyJob.run(["timeout", "--signal=TERM", "--kill-after=2s", "30s",
-      "bash", "-o", "pipefail", "-c", "\"$0\" item view \"$1\" | wl-copy --sensitive >/dev/null 2>&1", passCli, uri])
+    copyJob.run(["python3", pluginFile("autofill.py"), "copy"], JSON.stringify({
+      cli: passCli,
+      shareId: String(item.shareId),
+      itemId: String(item.id),
+      field: String(field || "password")
+    }) + "\n")
   }
 
   // Copies a value the panel already holds (a 2FA code, a generated password).
@@ -394,6 +442,7 @@ Item {
   function autofillItem(target, item, mode, options) {
     if (!target || !target.eligible || !item || filling) return false
     var opts = options || {}
+    appChoices = Model.rememberAppChoice(appChoices, target, item, Date.now())
     touchItem(item)
     var fieldKind = target.field ? String(target.field.kind || "") : ""
     var preferEmail = opts.preferEmail === true || mode === "email" || fieldKind === "email" || fieldKind === "login-text"
@@ -445,19 +494,65 @@ Item {
     if (result.ok) {
       notify(label + " copied", "success")
       copied(label)
-      if (sensitive !== false && clipboardClearMs > 0) clipboardClearTimer.restart()
-      else clipboardClearTimer.stop()
+      if (sensitive !== false && clipboardClearMs > 0) scheduleClipboardClear(Date.now() + clipboardClearMs)
+      else if (clipboardClearAt > 0) scheduleClipboardClear(0)
     } else {
       handleFailure(result, "Could not copy " + label.toLowerCase() + ".")
     }
   }
 
+  // Arms the wipe of a just-copied secret (or drops a pending one when
+  // `clearAt` is 0) and shares the deadline with the other instances.
+  function scheduleClipboardClear(clearAt) {
+    now = Date.now()
+    _clipboardSetAt = now
+    clipboardClearAt = clearAt > now ? clearAt : 0
+    if (clipboardClearAt > 0) {
+      clipboardClearTimer.interval = Math.max(1, clipboardClearAt - now)
+      clipboardClearTimer.restart()
+    } else {
+      clipboardClearTimer.stop()
+    }
+    shareState()
+  }
+
+  // Another instance copied or wiped a secret more recently: show its deadline.
+  // That instance does the wipe; this timer only fires late, in case it is gone.
+  function adoptClipboardState(state) {
+    var current = Date.now()
+    if (!state || !(state.setAt > _clipboardSetAt) || state.setAt > current + 1000) return
+    _clipboardSetAt = state.setAt
+    now = current
+    clipboardClearAt = state.clearAt > current ? state.clearAt : 0
+    if (clipboardClearAt > 0) {
+      clipboardClearTimer.interval = Math.max(1, clipboardClearAt - current) + 1500
+      clipboardClearTimer.restart()
+    } else {
+      clipboardClearTimer.stop()
+    }
+  }
+
   function clearClipboard() {
     if (copying) {
+      clipboardClearTimer.interval = 1000
       clipboardClearTimer.restart()
       return
     }
-    Quickshell.execDetached(["timeout", "10s", "wl-copy", "--clear"])
+    wipeClipboard()
+  }
+
+  // Wipes the copied secret before its countdown ends.
+  function clearClipboardNow() {
+    if (clipboardClearAt > 0) wipeClipboard()
+  }
+
+  // Clears the clipboard only while it still holds a secret (wl-copy --sensitive
+  // marks it with x-kde-passwordManagerHint), so anything copied since is left
+  // alone. A fixed script with no interpolated values.
+  function wipeClipboard() {
+    Quickshell.execDetached(["timeout", "10s", "sh", "-c",
+      "wl-paste --list-types 2>/dev/null | grep -qxF x-kde-passwordManagerHint && exec wl-copy --clear"])
+    scheduleClipboardClear(0)
   }
 
   // ── Inspector ───────────────────────────────────────────────────────────────
@@ -593,10 +688,6 @@ Item {
     createJob.run([passCli].concat(built.args), built.stdin)
   }
 
-  function launchApp() {
-    Quickshell.execDetached(["proton-pass"])
-  }
-
   function openUrl(url) {
     var target = Model.openableUrl(url)
     if (target !== "") Quickshell.execDetached(["xdg-open", target])
@@ -625,7 +716,24 @@ Item {
     id: copyJob
     property string label: "Password"
     environment: root.passCliEnvironment
-    onFinished: function(result) { root.finishCopy(result, label, true) }
+    timeoutMs: 30000
+    maxOutput: 8192
+    onFinished: function(result) {
+      var parsed = Model.parseJson(result.stdout)
+      if (result.ok && parsed && parsed.ok === true) {
+        root.finishCopy(result, label, true)
+        return
+      }
+      if (parsed && (Model.isSessionBlockingStatus(parsed.status) || parsed.status === "missing")) {
+        root.blockSession(parsed.status)
+        return
+      }
+      if (parsed && parsed.message) {
+        root.notify(String(parsed.message), "error")
+        return
+      }
+      root.finishCopy(result.ok ? { ok: false, kind: "error", stderr: "" } : result, label, true)
+    }
   }
 
   CliJob {
@@ -680,7 +788,11 @@ Item {
         return
       }
       // The feed ends itself after a while; keep codes flowing while someone is looking.
-      if (root._liveTotpWanted && result.ok) restartFeed.restart()
+      // A failed run is retried too, slowly, so codes do not stay blank for good.
+      if (root._liveTotpWanted) {
+        restartFeed.interval = result.ok ? 250 : 5000
+        restartFeed.restart()
+      }
     }
   }
 
@@ -777,6 +889,8 @@ Item {
     onFinished: function(result) {
       var parsed = Model.parseJson(result.stdout)
       if (result.ok && parsed && parsed.ok === true) {
+        // autofill.py never puts a secret clipboard entry back, so a pending wipe is moot.
+        if (root.clipboardClearAt > 0) root.scheduleClipboardClear(0)
         root.filled(label)
         return
       }
@@ -803,14 +917,13 @@ Item {
 
   Timer {
     id: clipboardClearTimer
-    interval: Math.max(1, root.clipboardClearMs)
     onTriggered: root.clearClipboard()
   }
 
   Timer {
     id: cacheWriteTimer
     interval: 1500
-    onTriggered: root.writeCache(fetchJob.running ? root._peerRefreshingAt : 0)
+    onTriggered: root.shareState()
   }
 
   Timer {
@@ -819,11 +932,12 @@ Item {
     onTriggered: if (root._liveTotpWanted) root.startLiveTotp()
   }
 
-  // Drives countdown rings and the inspector's 2FA refresh.
+  // Drives countdown rings, the inspector's 2FA refresh and the clipboard countdown.
   Timer {
     interval: 1000
     repeat: true
     running: root._liveTotpWanted || (root.inspector !== null && root.inspector.hasTotp === true)
+      || root.clipboardClearAt > 0
     triggeredOnStart: true
     onTriggered: {
       var previous = root.now

@@ -5,8 +5,8 @@ import qs.Commons as Commons
 import qs.Ui
 import "Model.js" as Model
 
-// One item in the list: icon, title, one quiet subtitle line and, for 2FA items,
-// the live code without heavy chrome.
+// One item in the list: icon, title (with quiet passkey and pin marks), one
+// subtitle line and, for 2FA items, the live code without heavy chrome.
 CursorSurface {
   id: root
 
@@ -19,8 +19,12 @@ CursorSurface {
   property color accent: Commons.Color.accent
   property string fontFamily: Style.font.family
   property string hint: ""
+  // Mark pinned items outside the Pinned section (search results, Suggested).
+  property bool pinMark: false
 
   readonly property bool totp: item ? item.hasTotp === true : false
+  readonly property bool passkey: item ? item.hasPasskey === true : false
+  readonly property bool pinned: pinMark && item ? item.pinned === true : false
 
   signal activated()
   signal hovered()
@@ -59,15 +63,42 @@ CursorSurface {
       Layout.alignment: Qt.AlignVCenter
       spacing: Style.space(1)
 
-      Text {
+      RowLayout {
         Layout.fillWidth: true
-        text: root.item ? String(root.item.title || "Untitled") : ""
-        textFormat: Text.PlainText
-        color: root.foreground
-        font.family: root.fontFamily
-        font.pixelSize: Style.font.body
-        font.bold: root.hasCursor
-        elide: Text.ElideRight
+        spacing: Style.space(5)
+
+        Text {
+          Layout.fillWidth: true
+          Layout.maximumWidth: Math.ceil(implicitWidth)
+          text: root.item ? String(root.item.title || "Untitled") : ""
+          textFormat: Text.PlainText
+          color: root.foreground
+          font.family: root.fontFamily
+          font.pixelSize: Style.font.body
+          elide: Text.ElideRight
+        }
+
+        Text {
+          visible: root.passkey
+          Layout.alignment: Qt.AlignVCenter
+          text: "󰈷"
+          textFormat: Text.PlainText
+          color: root.dim
+          font.family: root.fontFamily
+          font.pixelSize: Style.font.body
+        }
+
+        Text {
+          visible: root.pinned
+          Layout.alignment: Qt.AlignVCenter
+          text: "󰐃"
+          textFormat: Text.PlainText
+          color: root.dim
+          font.family: root.fontFamily
+          font.pixelSize: Style.font.body
+        }
+
+        Item { Layout.fillWidth: true }
       }
 
       Text {

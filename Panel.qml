@@ -48,12 +48,6 @@ Panel {
   readonly property bool targetIsTerminal: !!(activeTarget && activeTarget.isTerminal === true)
   readonly property string targetLabel: {
     if (!canAutofill) return ""
-    if (typeof Model.detectSsoProvider === "function") {
-      var sso = String(Model.detectSsoProvider(activeTarget) || "")
-      if (sso !== "") return sso
-    } else if (activeTarget && activeTarget.ssoProvider) {
-      return String(activeTarget.ssoProvider)
-    }
     return Model.targetAppLabel(activeTarget)
   }
 
@@ -69,15 +63,17 @@ Panel {
   readonly property bool searching: debouncedQuery.trim() !== ""
   readonly property var suggested: {
     if (searching || filter !== "all") return []
-    if (activeTarget && typeof Model.detectSsoProvider === "function")
-      return Model.suggestedItems(scoped, activeTarget, 4)
+    if (activeTarget) return Model.applyAppChoice(Model.suggestedItems(scoped, activeTarget, 4), scoped, pass.appChoices, activeTarget)
     return Model.suggestedItems(scoped, snapshotAppId, snapshotTitle, 4)
   }
+  readonly property var pinned: searching ? [] : Model.pinnedItems(scoped)
+  // Suggested stays first so Enter still acts on the match for the focused app.
   readonly property var listModel: searching
     ? Model.buildListRows([{ title: "", items: Model.searchItems(ranked, debouncedQuery) }])
     : Model.buildListRows([
         { title: "Suggested", items: suggested },
-        { title: filter === "all" ? "Recent" : Model.filterLabel(filter), items: ranked }
+        { title: "Pinned", items: pinned },
+        { title: filter === "all" ? "Recent" : (suggested.length + pinned.length > 0 ? Model.filterLabel(filter) : ""), items: ranked }
       ])
   readonly property int itemCount: listModel.items.length
   readonly property var cursorItem: {
@@ -114,6 +110,13 @@ Panel {
 
   function refresh() {
     pass.refresh(true)
+  }
+
+  // ── Clipboard countdown (shown by the footer and the bar tooltip) ───────────
+  readonly property int clipboardSecondsLeft: pass.clipboardSecondsLeft
+
+  function clearClipboardNow() {
+    pass.clearClipboardNow()
   }
 
   function switchPanel(direction) {
@@ -202,21 +205,24 @@ Panel {
     if (listPage) listPage.revealCursor()
   }
 
-  function pointAt(item) {
-    for (var i = 0; i < itemCount; i++) {
-      var row = listModel.rows[listModel.items[i]]
-      if (row && row.item === item) {
-        cursor = i
-        return
-      }
-    }
-  }
-
   onListModelChanged: {
     if (cursor >= itemCount) cursor = Math.max(0, itemCount - 1)
   }
 
   // ── Actions ─────────────────────────────────────────────────────────────────
+
+  // Pins or unpins an item (Ctrl+P). In the list the cursor follows the item
+  // into or out of the Pinned section, so pressing again undoes it.
+  function togglePin(item) {
+    var target = item || (page === "detail" ? selectedItem : cursorItem)
+    if (!target || blocked) return
+    var updated = pass.togglePin(target)
+    if (!updated || page !== "list") return
+    var index = Model.cursorIndexOf(listModel, updated)
+    if (index < 0) return
+    cursor = index
+    if (listPage) listPage.revealCursor()
+  }
 
   function rowHint(item) {
     if (!item) return ""
@@ -292,7 +298,7 @@ Panel {
       if (live && live.code) opts.value = live.code
     }
     var capturedTarget = activeTarget
-    if ((fillMode === "password" || fillMode === "login") && target.hasTotp === true) {
+    if (Model.wantsTotpHandoff(target, fillMode)) {
       _pendingHandoffTarget = capturedTarget
       _pendingHandoffItem = target
     } else {
@@ -373,6 +379,17 @@ Panel {
     focusPage()
   }
 
+  // Opens straight on the new-login form for a password the floating bar just
+  // generated. The password arrives in memory and leaves with the form: it is
+  // dropped when the panel closes, like everything else the form holds.
+  function openCreateWith(title, password) {
+    open()
+    createPassword = ""
+    page = "create"
+    createPage.prepare(String(title || ""), String(password || ""), vault || (vaults.length > 0 ? vaults[0].shareId : ""))
+    focusPage()
+  }
+
   function back() {
     if (page === "list") {
       if (query !== "") {
@@ -429,7 +446,7 @@ Panel {
     }
     function onFilled(label) {
       if (root._pendingHandoffItem && root._pendingHandoffTarget) {
-        var handoffPayload = JSON.stringify({ target: root._pendingHandoffTarget, item: root._pendingHandoffItem })
+        var handoffPayload = Model.handoffPayload(root._pendingHandoffTarget, root._pendingHandoffItem)
         root._pendingHandoffTarget = null
         root._pendingHandoffItem = null
         Quickshell.execDetached(["omarchy-shell", "-q", "io.github.cempack.proton-pass.autofill", "handoffTotp", handoffPayload])
@@ -533,7 +550,7 @@ Panel {
           visible: activePage || opacity > 0.01
           enabled: activePage
           opacity: activePage ? 1 : 0
-          Behavior on opacity { NumberAnimation { duration: Style.duration(120); easing.type: Easing.OutCubic } }
+          Behavior on opacity { NumberAnimation { duration: Style.duration(statusPage.activePage ? 150 : 80); easing.type: Easing.OutCubic } }
           panel: root
           pass: pass
         }
@@ -545,7 +562,7 @@ Panel {
           visible: activePage || opacity > 0.01
           enabled: activePage
           opacity: activePage ? 1 : 0
-          Behavior on opacity { NumberAnimation { duration: Style.duration(120); easing.type: Easing.OutCubic } }
+          Behavior on opacity { NumberAnimation { duration: Style.duration(listPage.activePage ? 150 : 80); easing.type: Easing.OutCubic } }
           panel: root
           pass: pass
         }
@@ -557,7 +574,7 @@ Panel {
           visible: activePage || opacity > 0.01
           enabled: activePage
           opacity: activePage ? 1 : 0
-          Behavior on opacity { NumberAnimation { duration: Style.duration(120); easing.type: Easing.OutCubic } }
+          Behavior on opacity { NumberAnimation { duration: Style.duration(detailPage.activePage ? 150 : 80); easing.type: Easing.OutCubic } }
           panel: root
           pass: pass
         }
@@ -569,7 +586,7 @@ Panel {
           visible: activePage || opacity > 0.01
           enabled: activePage
           opacity: activePage ? 1 : 0
-          Behavior on opacity { NumberAnimation { duration: Style.duration(120); easing.type: Easing.OutCubic } }
+          Behavior on opacity { NumberAnimation { duration: Style.duration(generatorPage.activePage ? 150 : 80); easing.type: Easing.OutCubic } }
           panel: root
           pass: pass
         }
@@ -581,7 +598,7 @@ Panel {
           visible: activePage || opacity > 0.01
           enabled: activePage
           opacity: activePage ? 1 : 0
-          Behavior on opacity { NumberAnimation { duration: Style.duration(120); easing.type: Easing.OutCubic } }
+          Behavior on opacity { NumberAnimation { duration: Style.duration(createPage.activePage ? 150 : 80); easing.type: Easing.OutCubic } }
           panel: root
           pass: pass
         }

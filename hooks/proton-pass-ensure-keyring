@@ -2,12 +2,9 @@
 # Bind Secret Service to Omarchy's unlocked Default keyring after the desktop starts.
 set -euo pipefail
 
-for id in elliot.proton-pass io.github.cempack.proton-pass; do
-  script="$HOME/.config/omarchy/plugins/$id/ensure_keyring.py"
-  if [[ -f $script ]]; then
-    exec python3 "$script"
-  fi
-done
-
-echo "proton-pass ensure_keyring.py not installed" >&2
-exit 1
+script="$HOME/.config/omarchy/plugins/io.github.cempack.proton-pass/ensure_keyring.py"
+if [[ ! -f $script ]]; then
+  echo "proton-pass ensure_keyring.py not installed" >&2
+  exit 1
+fi
+exec python3 "$script"

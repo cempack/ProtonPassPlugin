@@ -122,12 +122,7 @@ assert.strictEqual(Model.itemBriefSubtitle({ title: "GitHub", itemType: "login",
 assert.strictEqual(Model.itemBriefSubtitle({ title: "Work VPN", itemType: "login", username: "", email: "", urls: ["https://vpn.corp.io"], vaultName: "Work" }, true), "vpn.corp.io")
 assert.strictEqual(Model.itemBriefSubtitle({ title: "SSH", itemType: "ssh-key", vaultName: "Work" }, true), "SSH key · Work")
 
-// Browser exclusion and autofill action selection.
-assert.strictEqual(Model.isBrowserWindow({ appClass: "brave-origin", tags: ["chromium-based-browser*"] }), true)
-assert.strictEqual(Model.isBrowserWindow({ appClass: "brave-x.com__-Default", tags: [] }), true)
-assert.strictEqual(Model.isBrowserWindow({ appClass: "firefox", tags: [] }), true)
-assert.strictEqual(Model.isBrowserWindow({ appClass: "antigravity", tags: ["omarchy-titlebar*"] }), false)
-assert.strictEqual(Model.isBrowserWindow({ appClass: "signal", tags: [] }, "signal, slack"), true)
+// Terminal detection and autofill action selection.
 assert.strictEqual(Model.isTerminalWindow({ appClass: "org.omarchy.agent", tags: ["terminal*"] }), true)
 assert.strictEqual(Model.targetAppLabel({ appClass: "org.omarchy.agent", tags: ["terminal*"] }), "Terminal")
 assert.strictEqual(Model.targetAppLabel({ appClass: "antigravity", tags: [] }), "Antigravity")

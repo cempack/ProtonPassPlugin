@@ -2,8 +2,11 @@ import QtQuick
 import QtQuick.Layouts
 import qs.Commons
 import qs.Ui
+import "Model.js" as Model
 
-// Title row: back button on sub-pages, title, quiet status and core actions.
+// Title row: back button on sub-pages, title, quiet status and the actions that
+// belong to the current page. On the detail page it carries the item's icon,
+// title and type · vault · site line, so the page below starts with actions.
 ColumnLayout {
   id: root
 
@@ -11,6 +14,7 @@ ColumnLayout {
   property var pass: null
 
   readonly property bool subPage: panel.page !== "list" && !panel.blocked
+  readonly property bool detailPage: subPage && panel.page === "detail" && panel.selectedItem !== null
   readonly property string title: {
     if (panel.blocked || panel.page === "list") return "Proton Pass"
     if (panel.page === "generator") return "Generator"
@@ -21,8 +25,10 @@ ColumnLayout {
     if (pass.signingIn) return "Waiting for browser…"
     if (pass.creating) return "Saving…"
     if (pass.refreshing && pass.items.length > 0) return "Syncing…"
+    if (detailPage) return Model.itemMeta(panel.selectedItem)
+    if (panel.blocked) return ""
     if (!subPage && panel.canAutofill && panel.targetLabel !== "")
-      return "Ready for " + panel.targetLabel
+      return "Fills into " + panel.targetLabel
     if (!subPage && pass.email !== "") return pass.email
     return ""
   }
@@ -45,8 +51,19 @@ ColumnLayout {
 
     PassIcon {
       visible: !root.subPage
-      iconSize: Style.font.icon + 2
+      iconSize: Style.font.display
       color: panel.foreground
+      Layout.alignment: Qt.AlignVCenter
+      Layout.rightMargin: Style.space(4)
+    }
+
+    Favicon {
+      visible: root.detailPage
+      item: root.detailPage ? panel.selectedItem : null
+      active: panel.opened && root.detailPage
+      size: Style.space(30)
+      foreground: panel.foreground
+      fontFamily: panel.fontFamily
       Layout.alignment: Qt.AlignVCenter
     }
 
@@ -78,7 +95,26 @@ ColumnLayout {
     }
 
     PanelActionButton {
-      visible: !panel.blocked && panel.page !== "generator"
+      visible: root.detailPage && Model.primaryUrl(panel.selectedItem) !== ""
+      iconText: "󰏌"
+      tooltipText: "Open website (Ctrl+O)"
+      foreground: panel.foreground
+      fontFamily: panel.fontFamily
+      onClicked: panel.openWebsite(panel.selectedItem)
+    }
+
+    PanelActionButton {
+      readonly property bool pinned: !!panel.selectedItem && panel.selectedItem.pinned === true
+      visible: !panel.blocked && panel.page === "detail" && panel.selectedItem !== null
+      iconText: pinned ? "󰐃" : "󰤱"
+      tooltipText: pinned ? "Unpin (Ctrl+P)" : "Pin to the top of the list (Ctrl+P)"
+      foreground: panel.foreground
+      fontFamily: panel.fontFamily
+      onClicked: panel.togglePin(panel.selectedItem)
+    }
+
+    PanelActionButton {
+      visible: !panel.blocked && panel.page === "list"
       iconText: "󰟵"
       tooltipText: "Password generator (Ctrl+G)"
       foreground: panel.foreground

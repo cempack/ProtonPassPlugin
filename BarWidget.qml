@@ -8,6 +8,8 @@ BarWidget {
 
   readonly property bool opened: panelLoader.item ? panelLoader.item.opened === true : false
   readonly property bool popoutSwitchClosing: panelLoader.item ? panelLoader.item.popoutSwitchClosing === true : false
+  // Seconds until a copied secret is wiped from the clipboard; 0 when none is pending.
+  readonly property int clipboardSecondsLeft: panelLoader.item ? Number(panelLoader.item.clipboardSecondsLeft || 0) : 0
 
   function injectPanel() {
     var target = panelLoader.item
@@ -37,6 +39,18 @@ BarWidget {
 
   function refresh() {
     if (panelLoader.item && panelLoader.item.refresh) panelLoader.item.refresh()
+  }
+
+  // The floating bar offered to save a password it just generated. The value
+  // is handed over in-process from the plugin's service: it never travels over
+  // IPC, argv or disk. Only one bar's widget finds it; the rest see nothing.
+  function saveGenerated() {
+    var shell = root.bar ? root.bar.shell : null
+    var service = shell && typeof shell.serviceFor === "function" ? shell.serviceFor(root.moduleName) : null
+    var pending = service && typeof service.takePendingSave === "function" ? service.takePendingSave() : null
+    var panel = panelLoader.item
+    if (!pending || !panel || typeof panel.openCreateWith !== "function") return
+    panel.openCreateWith(pending.title, pending.password)
   }
 
   function quickFill() {
@@ -74,6 +88,7 @@ BarWidget {
     function hide(): void { root.close() }
     function toggle(): void { root.togglePanel() }
     function quickfill(): void { root.quickFill() }
+    function saveGenerated(): void { root.saveGenerated() }
   }
 
   BarIconButton {
@@ -86,7 +101,9 @@ BarWidget {
         color: button.foreground
       }
     }
-    tooltipText: "Proton Pass"
+    tooltipText: root.clipboardSecondsLeft > 0
+      ? "Proton Pass · clipboard clears in " + root.clipboardSecondsLeft + "s"
+      : "Proton Pass"
     onPressed: function(buttonCode) {
       if (buttonCode === Qt.RightButton) root.refresh()
       else if (buttonCode === Qt.MiddleButton) {

@@ -15,7 +15,8 @@ Modes:
       1. Explicit password / 2FA fields anywhere outside browsers (never multiline).
       2. Explicit email/login inputs outside terminals & multiline composers.
       3. Single-line inputs inside auth/login/unlock dialogs, SSO popups, or
-         logged-out Discord screens.
+         logged-out Discord screens, and text fields that share a form with a
+         password field (the username half of a login form).
       4. Sensitive-only single-line inputs (e.g. OAuth webviews) outside
          editors, chat/mail apps, and terminals.
       5. Single-line inputs in non-editor, non-chat desktop apps that have a
@@ -41,7 +42,7 @@ import select
 import socket
 import sys
 import time
-from typing import Callable, Optional
+from collections.abc import Callable
 
 import autofill
 import fetch
@@ -81,9 +82,9 @@ SSO_PROVIDER_VAULT_TOKENS: dict[str, frozenset[str]] = {
 class VaultIndex:
     """Lightweight stat-cached set of app/SSO tokens that have saved logins/2FA."""
 
-    def __init__(self, path: Optional[str] = None) -> None:
+    def __init__(self, path: str | None = None) -> None:
         self.path = path or os.path.join(fetch.cache_dir(), "proton-pass.json")
-        self._cache_key: Optional[tuple[int, int, int]] = None
+        self._cache_key: tuple[int, int, int] | None = None
         self._tokens: set[str] = set()
 
     def tokens(self) -> set[str]:
@@ -117,7 +118,7 @@ class VaultIndex:
 def extract_vault_app_tokens(cache_path: str) -> set[str]:
     out: set[str] = set()
     try:
-        with open(cache_path, "r", encoding="utf-8") as fh:
+        with open(cache_path, encoding="utf-8") as fh:
             data = json.load(fh)
     except Exception:
         return out
@@ -144,13 +145,17 @@ def extract_vault_app_tokens(cache_path: str) -> set[str]:
 
 
 class AtspiCache:
-    """Short-TTL cache keyed by (address, title, icId, icCap) to avoid D-Bus spam."""
+    """Short-TTL cache keyed by (address, title, icId, icCap) to avoid D-Bus spam.
 
-    def __init__(self, hit_ttl: float = 2.0, miss_ttl: float = 2.5) -> None:
+    Two plain text fields in one window share a key, so the hit TTL is what
+    bounds how long a label from the previous field can linger.
+    """
+
+    def __init__(self, hit_ttl: float = 0.6, miss_ttl: float = 1.5) -> None:
         self.hit_ttl = hit_ttl
         self.miss_ttl = miss_ttl
-        self._key: Optional[tuple] = None
-        self._value: Optional[dict] = None
+        self._key: tuple | None = None
+        self._value: dict | None = None
         self._expires_at: float = 0.0
 
     def get_or_query(
@@ -158,8 +163,8 @@ class AtspiCache:
         key: tuple,
         pid: int,
         app_class: str,
-        now: Optional[float] = None,
-    ) -> Optional[dict]:
+        now: float | None = None,
+    ) -> dict | None:
         ts = time.monotonic() if now is None else now
         if self._key == key and ts < self._expires_at:
             return self._value
@@ -183,11 +188,11 @@ def hyprland_event_socket_path() -> str:
     return os.path.join(runtime, "hypr", sig, ".socket2.sock")
 
 
-def connect_hyprland_events() -> Optional[socket.socket]:
+def connect_hyprland_events() -> socket.socket | None:
     path = hyprland_event_socket_path()
     if not path or not os.path.exists(path):
         return None
-    sock: Optional[socket.socket] = None
+    sock: socket.socket | None = None
     try:
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         sock.settimeout(1.0)
@@ -210,7 +215,7 @@ class HyprEventStream:
 
     def __init__(
         self,
-        connector: Callable[[], Optional[socket.socket]] = connect_hyprland_events,
+        connector: Callable[[], socket.socket | None] = connect_hyprland_events,
         initial_backoff: float = 1.0,
         max_backoff: float = 15.0,
     ) -> None:
@@ -219,10 +224,10 @@ class HyprEventStream:
         self._max_backoff = max_backoff
         self._backoff = initial_backoff
         self._next_reconnect_at = 0.0
-        self.sock: Optional[socket.socket] = None
+        self.sock: socket.socket | None = None
         self._buf = b""
 
-    def connect_initial(self, now: Optional[float] = None) -> bool:
+    def connect_initial(self, now: float | None = None) -> bool:
         ts = time.monotonic() if now is None else now
         return self.maybe_reconnect(ts)
 
@@ -242,7 +247,7 @@ class HyprEventStream:
         self._backoff = min(self._max_backoff, self._backoff * 2.0)
         return False
 
-    def next_reconnect_deadline(self) -> Optional[float]:
+    def next_reconnect_deadline(self) -> float | None:
         if self.sock is not None or self._next_reconnect_at <= 0.0:
             return None
         return self._next_reconnect_at
@@ -267,7 +272,7 @@ class HyprEventStream:
             self.sock = None
         self._buf = b""
 
-    def drain(self, current_address: str, now: Optional[float] = None) -> bool:
+    def drain(self, current_address: str, now: float | None = None) -> bool:
         """Read available events without blocking; return True if a state check is needed."""
         if self.sock is None:
             return False
@@ -343,8 +348,9 @@ def should_prompt(state: dict, mode: str) -> bool:
         # 2. Explicit email/login inputs outside terminals & multiline composers.
         if kind == "email" and confidence == "explicit" and not is_terminal:
             return True
-        # 3. Single-line inputs inside auth/login/unlock dialogs, SSO popups, or logged-out Discord screens.
-        if confidence == "dialog" and not is_editor and not is_terminal:
+        # 3. Single-line inputs inside auth/login/unlock dialogs, SSO popups, or logged-out Discord
+        #    screens, and text fields that share a form with a password field.
+        if confidence in {"dialog", "form"} and not is_editor and not is_terminal:
             return True
         # 4. Sensitive-only single-line inputs (e.g. OAuth/private webviews) outside editors/chats/terminals.
         if confidence == "sensitive" and not is_editor and not is_chat and not is_terminal:
@@ -372,8 +378,8 @@ def should_prompt(state: dict, mode: str) -> bool:
 def snapshot_payload(
     mode: str,
     excluded_raw: str,
-    vault_index: Optional[VaultIndex] = None,
-    atspi_cache: Optional[AtspiCache] = None,
+    vault_index: VaultIndex | None = None,
+    atspi_cache: AtspiCache | None = None,
 ) -> dict:
     info = autofill.inspect_target(excluded_raw, include_atspi=False, include_cursor=False)
     field = dict(info.get("field") or {})
@@ -525,13 +531,13 @@ class EmitController:
 
     def __init__(self, hide_grace_sec: float = 0.35) -> None:
         self.hide_grace_sec = max(0.0, hide_grace_sec)
-        self._last_sig: Optional[tuple] = None
+        self._last_sig: tuple | None = None
         self._last_shown: bool = False
         self._last_shown_addr: str = ""
-        self._pending_hide_payload: Optional[dict] = None
+        self._pending_hide_payload: dict | None = None
         self._pending_hide_until: float = 0.0
 
-    def process(self, payload: dict, now: float) -> Optional[dict]:
+    def process(self, payload: dict, now: float) -> dict | None:
         show = bool(payload.get("show"))
         addr = str(payload.get("address") or "")
 
@@ -563,17 +569,17 @@ class EmitController:
         # Window switched away, closed, or already hidden: commit immediately.
         return self._commit_hide(payload)
 
-    def flush_due(self, now: float) -> Optional[dict]:
+    def flush_due(self, now: float) -> dict | None:
         if self._pending_hide_payload is not None and now >= self._pending_hide_until:
             return self._commit_hide(self._pending_hide_payload)
         return None
 
-    def next_deadline(self) -> Optional[float]:
+    def next_deadline(self) -> float | None:
         if self._pending_hide_payload is not None and self._pending_hide_until > 0.0:
             return self._pending_hide_until
         return None
 
-    def _commit_hide(self, payload: dict) -> Optional[dict]:
+    def _commit_hide(self, payload: dict) -> dict | None:
         self._pending_hide_payload = None
         self._pending_hide_until = 0.0
         self._last_shown = False
@@ -585,9 +591,12 @@ class EmitController:
         return None
 
 
-def poll_interval_for(payload: Optional[dict], base_interval: float, hypr_connected: bool) -> float:
+def poll_interval_for(payload: dict | None, base_interval: float, hypr_connected: bool) -> float:
     """Back off polling when Hyprland IPC is live and the active window is ineligible or idle."""
-    if not hypr_connected or not isinstance(payload, dict):
+    if not hypr_connected:
+        # Without the compositor socket every poll starts hyprctl: keep it slow.
+        return max(base_interval, 0.45)
+    if not isinstance(payload, dict):
         return base_interval
     if not payload.get("eligible"):
         return max(base_interval, 2.5)
@@ -606,7 +615,10 @@ def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description="Watch non-browser credential & text field focus")
     parser.add_argument("--mode", choices=("smart", "password", "all", "off"), default="smart")
     parser.add_argument("--exclude", default="")
-    parser.add_argument("--interval", type=float, default=0.45)
+    # Each poll is one request on Hyprland's socket and one D-Bus call, both
+    # in-process, so a short interval costs next to nothing and decides how
+    # soon the bar appears after a click into a field.
+    parser.add_argument("--interval", type=float, default=0.12)
     args = parser.parse_args(argv[1:])
 
     if args.mode == "off":
@@ -627,8 +639,8 @@ def main(argv: list[str]) -> int:
     hypr.connect_initial()
     emitter = EmitController()
 
-    base_interval = max(0.25, min(2.0, args.interval))
-    last_payload: Optional[dict] = None
+    base_interval = max(0.08, min(2.0, args.interval))
+    last_payload: dict | None = None
     last_check = 0.0
 
     try:
@@ -674,7 +686,12 @@ def main(argv: list[str]) -> int:
 
             if need_check:
                 last_check = now
-                payload = snapshot_payload(args.mode, args.exclude, vault_index, atspi_cache)
+                try:
+                    payload = snapshot_payload(args.mode, args.exclude, vault_index, atspi_cache)
+                except Exception:
+                    # One odd window or a11y hiccup must not end the watcher.
+                    atspi_cache.clear()
+                    continue
                 last_payload = payload
                 to_emit = emitter.process(payload, now)
                 if to_emit is not None:

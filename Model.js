@@ -47,9 +47,6 @@ function canonicalItemType(value) {
   var type = String(value || "").trim().toLowerCase().replace(/_/g, "-").replace(/\s+/g, "-")
   if (type === "creditcard") return "credit-card"
   if (type === "sshkey" || type === "ssh") return "ssh-key"
-  if (type === "credit-card" || type === "ssh-key") return type
-  if (type === "login" || type === "note" || type === "alias" || type === "identity" || type === "wifi" || type === "custom")
-    return type
   return type
 }
 
@@ -137,6 +134,23 @@ function hasTotpFrom(payload) {
   return uri !== ""
 }
 
+var MAX_PASSKEY_DOMAINS = 16
+
+// Relying-party domains of an item's passkeys (public metadata only).
+function passkeyDomainsFrom(raw) {
+  var source = raw && Array.isArray(raw.passkey_domains) ? raw.passkey_domains
+    : (raw && Array.isArray(raw.passkeyDomains) ? raw.passkeyDomains : [])
+  var out = []
+  for (var i = 0; i < source.length && out.length < MAX_PASSKEY_DOMAINS; i++) {
+    if (typeof source[i] !== "string") continue
+    var domain = source[i].trim().toLowerCase()
+    if (domain === "" || domain.length > 253 || out.indexOf(domain) >= 0) continue
+    if (!/^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$/.test(domain)) continue
+    out.push(domain)
+  }
+  return out
+}
+
 function normalizeItem(raw, vaultName) {
   if (!raw || typeof raw !== "object") return null
   var id = stringField(raw, ["id", "item_id", "itemId"])
@@ -158,6 +172,16 @@ function normalizeItem(raw, vaultName) {
         : "")
   var rawUsed = Number(raw.lastUsedAt || raw.last_used_at || 0)
   var lastUsedAt = isFinite(rawUsed) && rawUsed > 0 ? rawUsed : 0
+  var passkeyDomains = type === "login" ? passkeyDomainsFrom(raw) : []
+  var passkeyCount = type === "login" ? Math.floor(Number(raw.passkey_count || raw.passkeyCount || 0)) : 0
+  if (!isFinite(passkeyCount) || passkeyCount < 0) passkeyCount = 0
+  var hasPasskey = type === "login"
+    && (raw.has_passkey === true || raw.hasPasskey === true || passkeyCount > 0 || passkeyDomains.length > 0)
+  if (hasPasskey && passkeyCount === 0) passkeyCount = Math.max(1, passkeyDomains.length)
+  var pinChangedAt = Number(raw.pinChangedAt || 0)
+  if (!isFinite(pinChangedAt) || pinChangedAt < 0) pinChangedAt = 0
+  var pinned = raw.pinned === true
+  if (pinned && pinChangedAt === 0) pinChangedAt = 1
 
   return {
     id: id,
@@ -172,8 +196,13 @@ function normalizeItem(raw, vaultName) {
     createTime: stringField(raw, ["create_time", "createTime"]),
     modifyTime: stringField(raw, ["modify_time", "modifyTime"]),
     hasTotp: payload ? hasTotpFrom(payload) : (raw.has_totp === true || raw.hasTotp === true),
+    hasPasskey: hasPasskey,
+    passkeyCount: passkeyCount,
+    passkeyDomains: passkeyDomains,
     state: stringField(raw, ["state"]) || "Active",
     lastUsedAt: lastUsedAt,
+    pinned: pinned,
+    pinChangedAt: pinChangedAt,
     previewed: raw.previewed === true || raw.complete === true
   }
 }
@@ -268,36 +297,6 @@ function nextFaviconIndex(count, index, failed) {
   return i
 }
 
-function itemSubtitle(item) {
-  if (!item) return ""
-  var type = canonicalItemType(item.itemType)
-  var title = String(item.title || "").trim().toLowerCase()
-  if (type && type !== "login") {
-    if (type === "alias") {
-      var aliasAddr = String(item.email || "").trim()
-      if (aliasAddr !== "" && aliasAddr.toLowerCase() !== title) return aliasAddr
-    }
-    var label = itemTypeLabel(type)
-    var vault = String(item.vaultName || "").trim()
-    if (vault && vault.toLowerCase() !== title) return label + " · " + vault
-    return label
-  }
-  var urls = item.urls || []
-  var parts = [item.username, item.email, displayHost(urls.length > 0 ? urls[0] : ""), item.vaultName]
-  var seen = {}
-  var out = []
-  for (var i = 0; i < parts.length; i++) {
-    var part = String(parts[i] || "").trim()
-    if (part === "") continue
-    var key = part.toLowerCase()
-    if (seen[key] || key === title) continue
-    seen[key] = true
-    out.push(part)
-  }
-  if (out.length === 0) return String(item.vaultName || "")
-  return out.join(" · ")
-}
-
 function passUri(item, field) {
   if (!item) return ""
   var shareId = String(item.shareId || "")
@@ -319,7 +318,22 @@ function haystackFor(item) {
   var parts = [item.title, item.username, item.email, item.vaultName, itemTypeLabel(item.itemType), canonicalItemType(item.itemType)]
   var urls = item.urls || []
   for (var i = 0; i < urls.length; i++) parts.push(urls[i], hostnameToken(urls[i]))
+  var domains = item.passkeyDomains || []
+  for (var j = 0; j < domains.length; j++) parts.push(domains[j], hostnameToken(domains[j]))
+  if (item.hasPasskey === true) parts.push("passkey")
   return foldText(parts.join(" "))
+}
+
+// Host tokens an item answers to: its website hosts plus its passkey domains.
+function itemHostTokens(item) {
+  var out = []
+  if (!item || typeof item !== "object") return out
+  var sources = (item.urls || []).concat(item.passkeyDomains || [])
+  for (var i = 0; i < sources.length; i++) {
+    var token = hostnameToken(sources[i])
+    if (token && out.indexOf(token) < 0) out.push(token)
+  }
+  return out
 }
 
 var SECOND_LEVEL_TLDS = {
@@ -343,7 +357,10 @@ function hostnameToken(url) {
 
 // Every whitespace-separated term must match; results are ranked so exact title
 // hits beat prefix/word hits, which beat host hits, which beat username/vault
-// hits. Ties keep the input order.
+// hits. A term that is found nowhere may still match a title as an acronym
+// ("gh" → GitHub, "pp" → Proton Pass) or as an in-order abbreviation of one
+// word ("ms" → Microsoft); those items always rank below every literal match.
+// Ties keep the input order.
 function searchItems(items, query) {
   var list = items || []
   var foldedQuery = foldText(query).trim()
@@ -358,15 +375,63 @@ function searchItems(items, query) {
   return scored.map(function (entry) { return entry.item })
 }
 
+// Words of a title, split on separators and camelCase humps, folded for matching.
+function titleWords(title) {
+  var spaced = String(title || "")
+    .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
+    .replace(/([A-Z]+)([A-Z][a-z])/g, "$1 $2")
+  var parts = foldText(spaced).split(/[^a-z0-9]+/)
+  var out = []
+  for (var i = 0; i < parts.length; i++) if (parts[i] !== "") out.push(parts[i])
+  return out
+}
+
+// True when `term` appears in order inside `word`, starting at its first letter.
+function isAnchoredSubsequence(term, word) {
+  if (term.length < 2 || word.length <= term.length || word.charAt(0) !== term.charAt(0)) return false
+  var at = 1
+  for (var i = 1; i < term.length; i++) {
+    at = word.indexOf(term.charAt(i), at)
+    if (at < 0) return false
+    at += 1
+  }
+  return true
+}
+
+// Loose score (below 3, the weakest literal hit) for a term found nowhere in
+// the item: word initials first, then an abbreviation of a title word or host.
+function fuzzyTermScore(term, words, hostTokens) {
+  if (term.length < 2 || !/^[a-z0-9]+$/.test(term)) return 0
+  if (words.length > 1) {
+    var initials = ""
+    for (var i = 0; i < words.length; i++) initials += words[i].charAt(0)
+    if (initials === term) return 2.5
+    if (initials.indexOf(term) === 0) return 2.2
+  }
+  for (var w = 0; w < words.length; w++) if (isAnchoredSubsequence(term, words[w])) return 1.5
+  for (var h = 0; h < hostTokens.length; h++) if (isAnchoredSubsequence(term, hostTokens[h])) return 1
+  return 0
+}
+
 function searchScore(item, terms, foldedQuery) {
   if (!item || typeof item !== "object") return 0
   var title = foldText(item.title).trim()
-  var hosts = foldText((item.urls || []).map(hostnameToken).join(" "))
+  var hostTokens = itemHostTokens(item)
+  var hosts = foldText(hostTokens.join(" "))
   var haystack = haystackFor(item)
+  var words = null
   var total = 0
+  var loose = false
   for (var i = 0; i < terms.length; i++) {
     var term = terms[i]
-    if (haystack.indexOf(term) < 0) return 0
+    if (haystack.indexOf(term) < 0) {
+      if (words === null) words = titleWords(item.title)
+      var fuzzy = fuzzyTermScore(term, words, hostTokens)
+      if (fuzzy <= 0) return 0
+      total += fuzzy
+      loose = true
+      continue
+    }
     if (title === term) total += 50
     else if (title.indexOf(term) === 0) total += 40
     else if (new RegExp("(?:^|[^a-z0-9])" + escapeRegex(term)).test(title)) total += 25
@@ -375,7 +440,8 @@ function searchScore(item, terms, foldedQuery) {
     else total += 3
   }
   if (foldedQuery && title === foldedQuery && terms.length > 1) total += 20
-  return total
+  // One loose term drops the whole item under every literal match (which score 3+).
+  return loose ? total / 10000 : total
 }
 
 var SUGGEST_NOISE_WORDS = {
@@ -527,7 +593,7 @@ function scoreItemsForTokens(list, tokens, hostAliases, fieldKind) {
     var score = 0
     var matchedTokens = 0
     var itemTitle = foldText(item.title).trim()
-    var urls = item.urls || []
+    var hostTokens = itemHostTokens(item)
     if (appPhrase && itemTitle === appPhrase) {
       score = 105
       matchedTokens = meaningfulTokens.length
@@ -537,9 +603,9 @@ function scoreItemsForTokens(list, tokens, hostAliases, fieldKind) {
       var tokScore = 0
       if (itemTitle === tok) tokScore = Math.max(tokScore, 100)
       else if (itemTitle.length >= 3 && hasWordMatch(itemTitle, tok)) tokScore = Math.max(tokScore, 85)
-      for (var u = 0; u < urls.length; u++) {
-        var hostTok = hostnameToken(urls[u])
-        if (hostTok && hostTok.length >= 3 && hostTok === tok) tokScore = Math.max(tokScore, 95)
+      for (var u = 0; u < hostTokens.length; u++) {
+        var hostTok = hostTokens[u]
+        if (hostTok.length >= 3 && hostTok === tok) tokScore = Math.max(tokScore, 95)
       }
       if (tokScore > 0) {
         matchedTokens += 1
@@ -547,9 +613,8 @@ function scoreItemsForTokens(list, tokens, hostAliases, fieldKind) {
       }
     }
     if (hostAliases.length > 0 && score < 95) {
-      for (var h = 0; h < urls.length; h++) {
-        var aliasHost = hostnameToken(urls[h])
-        if (aliasHost && aliasSet[aliasHost]) score = Math.max(score, 90)
+      for (var h = 0; h < hostTokens.length; h++) {
+        if (aliasSet[hostTokens[h]]) score = Math.max(score, 90)
       }
       for (var k = 0; k < hostAliases.length; k++) {
         var aliasWord = hostAliases[k]
@@ -647,7 +712,7 @@ function suggestedItems(items, appIdOrTarget, titleOrLimit, limit, ssoProvider) 
       var score = 0
       var matchedTokens = 0
       var titleText = foldText(item.title).trim()
-      var urls = item.urls || []
+      var hostTokens = itemHostTokens(item)
 
       if (appPhrase && titleText === appPhrase) {
         score = 105
@@ -660,9 +725,9 @@ function suggestedItems(items, appIdOrTarget, titleOrLimit, limit, ssoProvider) 
         var tokScore = 0
         if (titleText === tok) tokScore = Math.max(tokScore, 100)
         else if (titleText.length >= 3 && hasWordMatch(titleText, tok)) tokScore = Math.max(tokScore, 85)
-        for (var u = 0; u < urls.length; u++) {
-          var hostTok = hostnameToken(urls[u])
-          if (hostTok && hostTok.length >= 3 && hostTok === tok) tokScore = Math.max(tokScore, 95)
+        for (var u = 0; u < hostTokens.length; u++) {
+          var hostTok = hostTokens[u]
+          if (hostTok.length >= 3 && hostTok === tok) tokScore = Math.max(tokScore, 95)
         }
         if (tokScore > 0) {
           matchedTokens += 1
@@ -677,9 +742,9 @@ function suggestedItems(items, appIdOrTarget, titleOrLimit, limit, ssoProvider) 
       }
 
       // Whole-word match of item URL host token in window title/appId.
-      for (var v = 0; v < urls.length; v++) {
-        var h = hostnameToken(urls[v])
-        if (h && h.length >= 3 && !SUGGEST_NOISE_WORDS[h] && !GENERIC_HOST_CLASSES[h] && hasWordMatch(hint, h)) {
+      for (var v = 0; v < hostTokens.length; v++) {
+        var h = hostTokens[v]
+        if (h.length >= 3 && !SUGGEST_NOISE_WORDS[h] && !GENERIC_HOST_CLASSES[h] && hasWordMatch(hint, h)) {
           score = Math.max(score, 70)
         }
       }
@@ -722,23 +787,6 @@ function recentlyUsed(items, limit) {
   var cap = parseInt(limit, 10)
   if (!isFinite(cap) || cap < 1) return list
   return list.slice(0, cap)
-}
-
-function withoutItems(items, skip) {
-  var seen = {}
-  var ignored = skip || []
-  for (var i = 0; i < ignored.length; i++) {
-    var key = itemKey(ignored[i])
-    if (key !== "/") seen[key] = true
-  }
-  var list = items || []
-  var out = []
-  for (var j = 0; j < list.length; j++) {
-    var key = itemKey(list[j])
-    if (key === "/" || seen[key]) continue
-    out.push(list[j])
-  }
-  return out
 }
 
 function cleanCliText(text) {
@@ -1006,6 +1054,48 @@ function attachmentFields(source) {
   return fields
 }
 
+// One row per passkey: the relying-party domain and, when known, its account.
+// The key envelope, credential id and user handle are never read.
+function passkeyFields(payload) {
+  var list = payload && Array.isArray(payload.passkeys) ? payload.passkeys : []
+  var fields = []
+  for (var i = 0; i < list.length; i++) {
+    var entry = list[i]
+    if (!entry || typeof entry !== "object") continue
+    var domain = stringField(entry, ["rp_id", "domain"]).trim().toLowerCase()
+    if (domain === "") continue
+    var account = stringField(entry, ["user_name", "user_display_name"]).trim()
+    var label = account !== "" && account.length <= 64 ? "Passkey · " + account : "Passkey"
+    fields.push(makeInspectorField("passkey-" + i, label, "passkey", domain.slice(0, 253), ""))
+  }
+  return fields
+}
+
+// Type, vault and website on one quiet line, for the detail header.
+function itemMeta(item) {
+  if (!item) return ""
+  var parts = [itemTypeLabel(item.itemType), String(item.vaultName || "").trim(), displayHost(primaryUrl(item))]
+  var out = []
+  for (var i = 0; i < parts.length; i++) if (parts[i] !== "" && out.indexOf(parts[i]) < 0) out.push(parts[i])
+  return out.join(" · ")
+}
+
+function inspectorHasSecret(inspector) {
+  var sections = inspector && Array.isArray(inspector.sections) ? inspector.sections : []
+  for (var i = 0; i < sections.length; i++) {
+    var fields = sections[i].fields || []
+    for (var j = 0; j < fields.length; j++) if (fields[j].kind === "secret") return true
+  }
+  return false
+}
+
+// A section header that only repeats the item's type ("Login" on a login) says nothing.
+function sectionHeaderFor(inspector, index, title) {
+  var text = String(title || "")
+  if (index === 0 && inspector && text === itemTypeLabel(inspector.itemType)) return ""
+  return text
+}
+
 function inspectorHasTotp(sections) {
   for (var i = 0; i < sections.length; i++) {
     var fields = sections[i].fields || []
@@ -1039,6 +1129,7 @@ function parseItemInspector(raw) {
     if (hasTotpFrom(payload))
       pushInspectorField(loginFields, "totp", "Code", "totp", "", "totp")
     addInspectorSection(sections, "Login", loginFields)
+    addInspectorSection(sections, "Passkeys", passkeyFields(payload))
   } else if (type === "note") {
     addInspectorSection(sections, "Note", fieldsFromSpec({ note: stringField(content, ["note"]) }, [["note", "Note", "note", "note"]]))
   } else if (type === "credit-card") {
@@ -1200,7 +1291,7 @@ function mergePartialItemLists(previous, incoming, failedShareIds) {
 
 function serializeItem(item) {
   if (!item || typeof item !== "object") return null
-  return {
+  var row = {
     id: String(item.id || ""),
     shareId: String(item.shareId || ""),
     vaultId: String(item.vaultId || ""),
@@ -1217,9 +1308,38 @@ function serializeItem(item) {
     lastUsedAt: Number(item.lastUsedAt || 0) || 0,
     previewed: item.previewed === true
   }
+  if (item.hasPasskey === true) {
+    row.hasPasskey = true
+    row.passkeyCount = Math.max(1, Math.floor(Number(item.passkeyCount || 0)) || 0)
+    row.passkeyDomains = passkeyDomainsFrom(item)
+  }
+  var pinChangedAt = Number(item.pinChangedAt || 0) || 0
+  if (pinChangedAt > 0) {
+    row.pinned = item.pinned === true
+    row.pinChangedAt = pinChangedAt
+  }
+  return row
 }
 
-function serializeCache(email, fetchedAt, items, refreshingAt, warning) {
+// When a copied secret is due to be wiped: { clearAt, setAt } in ms, both 0 when
+// nothing is pending. `setAt` orders updates between the panel's instances.
+function clipboardState(clearAt, setAt) {
+  var clear = Number(clearAt)
+  var set = Number(setAt)
+  if (!isFinite(set) || set < 0) set = 0
+  if (!isFinite(clear) || clear < 0 || set === 0) clear = 0
+  // Never trust a deadline further out than the longest allowed delay.
+  if (clear > set + 300000) clear = set + 300000
+  return { clearAt: clear, setAt: set }
+}
+
+function clipboardSecondsLeft(clearAt, nowMs) {
+  var left = Number(clearAt) - Number(nowMs)
+  if (!isFinite(left) || left <= 0) return 0
+  return Math.ceil(left / 1000)
+}
+
+function serializeCache(email, fetchedAt, items, refreshingAt, warning, clipboard, appChoices) {
   var out = []
   var list = items || []
   for (var i = 0; i < list.length; i++) {
@@ -1230,19 +1350,27 @@ function serializeCache(email, fetchedAt, items, refreshingAt, warning) {
   if (!isFinite(at)) at = 0
   var refreshing = Number(refreshingAt)
   if (!isFinite(refreshing)) refreshing = 0
-  return {
+  var cache = {
     email: String(email || ""),
     fetchedAt: at,
     refreshingAt: refreshing,
     warning: parseFetchWarning(warning),
     items: out
   }
+  var clip = clipboard ? clipboardState(clipboard.clearAt, clipboard.setAt) : null
+  if (clip && clip.setAt > 0) {
+    cache.clipboardClearAt = clip.clearAt
+    cache.clipboardSetAt = clip.setAt
+  }
+  var choices = normalizeAppChoices(appChoices)
+  if (Object.keys(choices).length > 0) cache.appChoices = choices
+  return cache
 }
 
 function parseCache(raw) {
   var parsed = parseJson(raw)
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed))
-    return { ok: false, email: "", fetchedAt: 0, refreshingAt: 0, warning: null, items: [] }
+    return { ok: false, email: "", fetchedAt: 0, refreshingAt: 0, warning: null, items: [], clipboard: clipboardState(0, 0), appChoices: {} }
   var rows = asArray(parsed)
   var items = []
   for (var i = 0; i < rows.length; i++) {
@@ -1260,7 +1388,9 @@ function parseCache(raw) {
     fetchedAt: fetchedAt,
     refreshingAt: refreshingAt,
     warning: parseFetchWarning(parsed.warning),
-    items: items
+    items: items,
+    clipboard: clipboardState(parsed.clipboardClearAt, parsed.clipboardSetAt),
+    appChoices: normalizeAppChoices(parsed.appChoices)
   }
 }
 
@@ -1351,29 +1481,177 @@ function withChanges(item, patch) {
   return next
 }
 
-// A fresh item from pass-cli wins, except for local usage time and, when the
-// listing came back without login details, the details we already knew.
+// A fresh item from pass-cli wins, except for local state (usage time, and the
+// pin, where the most recent toggle wins) and, when the listing came back
+// without login details, the details we already knew.
 function mergeCached(fresh, cached) {
   var patch = {}
   var used = Math.max(Number(fresh.lastUsedAt || 0) || 0, Number(cached.lastUsedAt || 0) || 0)
   if (used > 0) patch.lastUsedAt = used
+  var cachedPin = Number(cached.pinChangedAt || 0) || 0
+  if (cachedPin > (Number(fresh.pinChangedAt || 0) || 0)) {
+    patch.pinned = cached.pinned === true
+    patch.pinChangedAt = cachedPin
+  }
   if (fresh.previewed !== true && cached.previewed === true) {
     patch.username = fresh.username || cached.username || ""
     patch.email = fresh.email || cached.email || ""
     patch.urls = fresh.urls && fresh.urls.length > 0 ? fresh.urls : (cached.urls || [])
     patch.hasTotp = fresh.hasTotp === true || cached.hasTotp === true
+    if (fresh.hasPasskey !== true && cached.hasPasskey === true) {
+      patch.hasPasskey = true
+      patch.passkeyCount = cached.passkeyCount || 1
+      patch.passkeyDomains = cached.passkeyDomains || []
+    }
     patch.previewed = true
   }
   return withChanges(fresh, patch)
 }
 
+// ── Pins ──────────────────────────────────────────────────────────────────────
+
+// Pinned items in a stable A–Z order, so the section never reshuffles on use.
+function pinnedItems(items) {
+  var list = items || []
+  var out = []
+  for (var i = 0; i < list.length; i++) if (list[i] && list[i].pinned === true) out.push(list[i])
+  out.sort(function (a, b) {
+    return foldText(a.title).localeCompare(foldText(b.title)) || itemKey(a).localeCompare(itemKey(b))
+  })
+  return out
+}
+
+// Cursor position of an item (by identity key) in a buildListRows() model, or -1.
+function cursorIndexOf(listModel, item) {
+  var key = itemKey(item)
+  if (!listModel || key === "" || key === "/") return -1
+  var rows = listModel.rows || []
+  var itemRows = listModel.items || []
+  for (var i = 0; i < itemRows.length; i++) {
+    var row = rows[itemRows[i]]
+    if (row && row.kind === "item" && row.key === key) return i
+  }
+  return -1
+}
+
+// ── Remembered account per app ────────────────────────────────────────────────
+
+// What a fill target is remembered under: its sign-in provider when there is
+// one (every Microsoft sign-in shares an account), otherwise its window class.
+function appChoiceKey(target) {
+  if (!target || typeof target !== "object") return ""
+  var name = detectSsoProvider(target) || String(target.appClass || target.class || "")
+  return foldText(name).trim().slice(0, 96)
+}
+
+// { "<app key>": { key: "<shareId>/<itemId>", at: <ms> } }, bounded and validated.
+function normalizeAppChoices(value) {
+  var out = {}
+  if (!value || typeof value !== "object" || Array.isArray(value)) return out
+  var names = Object.keys(value)
+  var kept = 0
+  for (var i = 0; i < names.length && kept < 200; i++) {
+    var entry = value[names[i]]
+    if (!entry || typeof entry !== "object") continue
+    var key = String(entry.key || "")
+    var at = Number(entry.at)
+    if (names[i] === "" || names[i] === "__proto__" || names[i].length > 96 || key.indexOf("/") < 1 || key.length > 256 || !isFinite(at) || at <= 0) continue
+    out[names[i]] = { key: key, at: at }
+    kept += 1
+  }
+  return out
+}
+
+// Union of two choice maps; for the same app the most recent pick wins.
+function mergeAppChoices(a, b) {
+  var out = normalizeAppChoices(a)
+  var other = normalizeAppChoices(b)
+  var names = Object.keys(other)
+  for (var i = 0; i < names.length; i++) {
+    var mine = out[names[i]]
+    if (!mine || other[names[i]].at > mine.at) out[names[i]] = other[names[i]]
+  }
+  return out
+}
+
+function rememberAppChoice(choices, target, item, nowMs) {
+  var name = appChoiceKey(target)
+  var key = itemKey(item)
+  if (name === "" || key === "" || key === "/") return normalizeAppChoices(choices)
+  var patch = {}
+  patch[name] = { key: key, at: Number(nowMs) || 1 }
+  return mergeAppChoices(choices, patch)
+}
+
+// Puts the account last filled into this app first, adding it when the usual
+// matching would not have found it at all.
+function applyAppChoice(matches, items, choices, target) {
+  var list = matches || []
+  var entry = choices ? choices[appChoiceKey(target)] : null
+  if (!entry) return list
+  var chosen = null
+  var all = items || []
+  for (var i = 0; i < all.length; i++) {
+    if (itemKey(all[i]) === entry.key) {
+      chosen = all[i]
+      break
+    }
+  }
+  if (!chosen) return list
+  return dedupeItemList([chosen], list)
+}
+
+// What the bar needs to offer a 2FA code after a fill, and nothing more: the
+// request goes through a command line, so it names the item instead of
+// carrying its username, email and websites.
+function handoffPayload(target, item) {
+  var t = target || {}
+  return JSON.stringify({
+    target: { address: String(t.address || ""), eligible: t.eligible === true, isTerminal: t.isTerminal === true },
+    item: { id: String(item && item.id || ""), shareId: String(item && item.shareId || "") }
+  })
+}
+
+function findItemByKey(items, ref) {
+  var key = itemKey(ref)
+  var list = items || []
+  if (key === "" || key === "/") return null
+  for (var i = 0; i < list.length; i++) if (itemKey(list[i]) === key) return list[i]
+  return null
+}
+
+// After a password or login fill, offer the item's 2FA code next, unless it has
+// a passkey: then the app asks for that, and a 2FA bar would only be in the way.
+function wantsTotpHandoff(item, mode) {
+  if (!item || item.hasTotp !== true || item.hasPasskey === true) return false
+  return mode === "password" || mode === "login"
+}
+
+// ── Passkeys ──────────────────────────────────────────────────────────────────
+
+// Changes whenever a passkey is added, removed or its item edited, so the
+// virtual authenticator's index is only rebuilt when it could be stale.
+function passkeySignature(items) {
+  var list = items || []
+  var parts = []
+  for (var i = 0; i < list.length; i++) {
+    var item = list[i]
+    if (!item || item.hasPasskey !== true) continue
+    parts.push(itemKey(item) + "@" + String(item.modifyTime || "") + "#" + String(item.passkeyCount || 0)
+      + ":" + (item.passkeyDomains || []).join(","))
+  }
+  parts.sort()
+  return parts.join("|")
+}
+
 // ── Filters ───────────────────────────────────────────────────────────────────
 
-var FILTER_ORDER = ["all", "totp", "login", "alias", "note", "credit-card", "identity", "ssh-key", "wifi", "custom"]
+var FILTER_ORDER = ["all", "totp", "passkey", "login", "alias", "note", "credit-card", "identity", "ssh-key", "wifi", "custom"]
 
 function filterLabel(key) {
   if (key === "all") return "All"
   if (key === "totp") return "2FA"
+  if (key === "passkey") return "Passkeys"
   if (key === "login") return "Logins"
   if (key === "alias") return "Aliases"
   if (key === "note") return "Notes"
@@ -1384,9 +1662,25 @@ function filterLabel(key) {
   return "Other"
 }
 
+// What a filter's items are called in running text: "Search 2FA items".
+function filterNoun(key) {
+  if (key === "totp") return "2FA items"
+  if (key === "passkey") return "passkeys"
+  if (key === "login") return "logins"
+  if (key === "alias") return "aliases"
+  if (key === "note") return "notes"
+  if (key === "credit-card") return "cards"
+  if (key === "identity") return "identities"
+  if (key === "ssh-key") return "SSH keys"
+  if (key === "wifi") return "Wi-Fi networks"
+  if (key === "custom") return "other items"
+  return "items"
+}
+
 function filterGlyph(key) {
-  if (key === "all") return "󰒺"
+  if (key === "all") return itemTypeGlyph("login")
   if (key === "totp") return "󰦯"
+  if (key === "passkey") return "󰈷"
   return itemTypeGlyph(key)
 }
 
@@ -1395,6 +1689,7 @@ function matchesFilter(item, filter) {
   var key = String(filter || "all")
   if (key === "all") return true
   if (key === "totp") return item.hasTotp === true
+  if (key === "passkey") return item.hasPasskey === true
   return canonicalItemType(item.itemType) === key
 }
 
@@ -1420,6 +1715,7 @@ function filterChips(items, shareId) {
     if (!matchesVault(item, shareId)) continue
     counts.all = (counts.all || 0) + 1
     if (item.hasTotp === true) counts.totp = (counts.totp || 0) + 1
+    if (item.hasPasskey === true) counts.passkey = (counts.passkey || 0) + 1
     var type = canonicalItemType(item.itemType) || "custom"
     counts[type] = (counts[type] || 0) + 1
   }
@@ -1444,7 +1740,8 @@ function nextFilter(chips, current, step) {
 // ── List rows ─────────────────────────────────────────────────────────────────
 
 // Flat rows for the list view: section headers and items. `items` lists the row
-// index of every item so the keyboard cursor can skip headers.
+// index of every item so the keyboard cursor can skip headers. An item listed
+// by several sections appears once, in the first.
 function buildListRows(sections) {
   var rows = []
   var itemRows = []
@@ -1464,7 +1761,7 @@ function buildListRows(sections) {
     if (section.title) rows.push({ kind: "header", title: section.title, count: entries.length, key: "h:" + section.title })
     for (var k = 0; k < entries.length; k++) {
       itemRows.push(rows.length)
-      rows.push({ kind: "item", item: entries[k], key: itemKey(entries[k]), cursor: itemRows.length - 1 })
+      rows.push({ kind: "item", item: entries[k], key: itemKey(entries[k]), cursor: itemRows.length - 1, section: String(section.title || "") })
     }
   }
   return { rows: rows, items: itemRows }
@@ -1496,6 +1793,7 @@ function parseTotpFeedLine(line) {
   var keys = Object.keys(raw)
   for (var i = 0; i < keys.length; i++) {
     var entry = raw[keys[i]]
+    if (keys[i] === "__proto__") continue
     if (!entry || typeof entry !== "object" || !/^\d{6,8}$/.test(String(entry.code || ""))) continue
     var period = Number(entry.period)
     if (!isFinite(period) || period <= 0 || period > 300) period = 30
@@ -1594,6 +1892,93 @@ function generatorStrength(options) {
   return { bits: bits, level: level, label: labels[level], fraction: Math.min(1, bits / 120) }
 }
 
+var COMMON_PASSWORD_PARTS = ["password", "passw0rd", "motdepasse", "qwerty", "azerty", "letmein", "welcome",
+  "admin", "iloveyou", "monkey", "dragon", "football", "baseball", "sunshine", "princess", "master", "login",
+  "abc123", "123456", "654321", "111111", "000000"]
+
+// Length of the shortest block the whole value is a repetition of ("abab" → 2), or 0.
+function repeatedBlockLength(chars) {
+  var n = chars.length
+  for (var p = 1; p <= Math.floor(n / 2); p++) {
+    var repeats = true
+    for (var i = p; i < n; i++) {
+      if (chars[i] !== chars[i - p]) {
+        repeats = false
+        break
+      }
+    }
+    if (repeats) return p
+  }
+  return 0
+}
+
+function containsCommonPassword(text) {
+  var lowered = foldText(text)
+  var plain = lowered.replace(/[^a-z0-9]/g, "")
+  var unleeted = lowered
+    .replace(/[@4]/g, "a").replace(/0/g, "o").replace(/[1!|]/g, "i").replace(/3/g, "e")
+    .replace(/[$5]/g, "s").replace(/7/g, "t").replace(/[^a-z]/g, "")
+  for (var i = 0; i < COMMON_PASSWORD_PARTS.length; i++) {
+    var part = COMMON_PASSWORD_PARTS[i]
+    if (plain.indexOf(part) >= 0 || unleeted.indexOf(part) >= 0) return true
+  }
+  return false
+}
+
+// Rough strength of one specific password: character-pool entropy, discounted
+// for repeats, runs ("abcd", "4321"), repeated blocks and well-known words.
+// Pure and in-memory; the value is never stored or logged. Returns
+// { level: 0-3, label, bits }, or level -1 with an empty label for an empty value.
+function passwordStrength(value) {
+  var text = String(value === undefined || value === null ? "" : value)
+  if (text === "") return { level: -1, label: "", bits: 0 }
+  var chars = Array.from(text).slice(0, 256)
+  var block = repeatedBlockLength(chars)
+  var scored = block > 0 ? chars.slice(0, block) : chars
+  var lower = false, upper = false, digit = false, symbol = false, other = false
+  var seen = {}
+  var unique = 0
+  var effective = 0
+  var previous = -1
+  var previousStep = 0
+  for (var i = 0; i < scored.length; i++) {
+    var ch = scored[i]
+    var code = ch.codePointAt(0)
+    if (code >= 97 && code <= 122) lower = true
+    else if (code >= 65 && code <= 90) upper = true
+    else if (code >= 48 && code <= 57) digit = true
+    else if (code < 128) symbol = true
+    else other = true
+    if (!seen[ch]) {
+      seen[ch] = true
+      unique += 1
+    }
+    // A character that continues a run adds little.
+    var step = previous < 0 ? 0 : code - previous
+    var predictable = previous >= 0 && (step === 1 || step === -1) && step === previousStep
+    effective += predictable ? 0.2 : 1
+    previousStep = step
+    previous = code
+  }
+  var pool = (lower ? 26 : 0) + (upper ? 26 : 0) + (digit ? 10 : 0) + (symbol ? 33 : 0) + (other ? 40 : 0)
+  // Few distinct characters cannot be worth more than their own alphabet.
+  var bits = effective * Math.log(Math.max(2, Math.min(pool, unique * 4))) / Math.LN2
+  if (block > 0) bits += 4
+  if (containsCommonPassword(text)) bits = Math.min(bits * 0.4, 30)
+  // "Word1234!" shapes are guessed long before their raw entropy suggests.
+  if (/^[A-Za-z]+[0-9]{1,4}[^A-Za-z0-9]{0,2}$/.test(text)) bits = Math.min(bits, 45)
+  bits = Math.round(bits)
+  var level = bits >= 80 ? 3 : bits >= 60 ? 2 : bits >= 40 ? 1 : 0
+  return { level: level, label: ["Weak", "Fair", "Good", "Strong"][level], bits: bits }
+}
+
+// Secret inspector fields whose value is a password (not a card number, key or PIN).
+function isPasswordField(field) {
+  if (!field || field.kind !== "secret") return false
+  if (String(field.id || "") === "password") return true
+  return /pass(?:word|phrase|code)|mot de passe/i.test(String(field.label || ""))
+}
+
 // ── Misc ──────────────────────────────────────────────────────────────────────
 
 function fieldLabel(field) {
@@ -1648,62 +2033,10 @@ function itemBriefSubtitle(item, multiVault) {
 }
 
 // ── System-wide autofill context ─────────────────────────────────────────────
-
-var BROWSER_CLASS_PATTERNS = [
-  /^brave(-origin|-browser)?$/i,
-  /^chromium(-browser)?$/i,
-  /^google-chrome(-beta|-unstable|-canary)?$/i,
-  /^firefox(-esr|-developer-edition|-nightly)?$/i,
-  /^librewolf$/i,
-  /^zen(-browser|-alpha|-twilight)?$/i,
-  /^vivaldi(-stable|-snapshot)?$/i,
-  /^microsoft-edge(-beta|-dev|-canary)?$/i,
-  /^helium(-browser)?$/i,
-  /^opera$/i,
-  /^floorp$/i,
-  /^waterfox$/i,
-  /^epiphany$/i,
-  /^org\.gnome\.epiphany$/i,
-  /^qutebrowser$/i,
-  /^tor[- ]?browser$/i,
-  /^mullvad[- ]?browser$/i,
-  /^ungoogled-chromium$/i,
-  /^thorium(-browser)?$/i,
-  /^(chrome|brave|chromium|vivaldi|msedge|helium)-.*-default$/i
-]
+// Browsers are excluded by autofill.py, which owns that list; nothing here re-checks it.
 
 function normalizeTag(tag) {
   return String(tag || "").trim().toLowerCase().replace(/\*$/, "")
-}
-
-function parseExcludedApps(raw) {
-  return String(raw || "")
-    .split(/[,\n]+/)
-    .map(function (entry) { return entry.trim().toLowerCase() })
-    .filter(function (entry) { return entry !== "" })
-}
-
-function isBrowserWindow(win, extraExcluded) {
-  if (!win || typeof win !== "object") return false
-  var tags = Array.isArray(win.tags) ? win.tags : []
-  for (var i = 0; i < tags.length; i++) {
-    var t = normalizeTag(tags[i])
-    if (t === "chromium-based-browser" || t === "firefox-based-browser") return true
-  }
-  var classes = [
-    String(win.appClass || win.class || "").trim(),
-    String(win.initialClass || "").trim()
-  ].filter(function (c) { return c !== "" })
-  var extras = Array.isArray(extraExcluded) ? extraExcluded : parseExcludedApps(extraExcluded)
-  for (var j = 0; j < classes.length; j++) {
-    var cls = classes[j]
-    var lower = cls.toLowerCase()
-    if (extras.indexOf(lower) >= 0) return true
-    for (var k = 0; k < BROWSER_CLASS_PATTERNS.length; k++) {
-      if (BROWSER_CLASS_PATTERNS[k].test(cls)) return true
-    }
-  }
-  return false
 }
 
 function isTerminalWindow(win) {
@@ -1809,7 +2142,7 @@ function pluginSettingsFromShellConfig(raw) {
     if (!Array.isArray(entries)) continue
     for (var i = 0; i < entries.length; i++) {
       var entry = entries[i]
-      if (entry && (entry.id === "io.github.cempack.proton-pass" || entry.id === "elliot.proton-pass"))
+      if (entry && entry.id === "io.github.cempack.proton-pass")
         return entry
     }
   }

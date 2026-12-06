@@ -110,23 +110,6 @@ assert.ok(!secretJson.includes("otpauth"))
 assert.ok(!secretJson.includes("1234"))
 assert.ok(!secretJson.includes("do not keep"))
 
-assert.strictEqual(Model.itemSubtitle(summaryLogin), "Personal")
-assert.strictEqual(Model.itemSubtitle(summaryNote), "Note · Personal")
-assert.strictEqual(Model.itemSubtitle(secretItems[0]), "elli · me@example.com · discord.com · Work")
-assert.strictEqual(Model.itemSubtitle({
-  title: "Proton",
-  username: "cempack",
-  email: "contact@elliotmoreau.fr",
-  urls: ["https://account.proton.me/"],
-  vaultName: "Personal"
-}), "cempack · contact@elliotmoreau.fr · account.proton.me · Personal")
-assert.strictEqual(Model.itemSubtitle({
-  title: "Proton",
-  username: "",
-  urls: ["https://account.proton.me/login"],
-  vaultName: "Work"
-}), "account.proton.me · Work")
-assert.ok(!String(Model.itemSubtitle(secretItems[0])).includes("super-secret"))
 assert.strictEqual(
   Model.passUri(secretItems[0], "password"),
   "pass://share-2/item-dc/password"
@@ -170,8 +153,6 @@ assert.deepStrictEqual(
   "modifyTime is the fallback when lastUsedAt is missing"
 )
 
-const skipped = Model.withoutItems(mixed, [summaryItems[0]])
-assert.deepStrictEqual(skipped.map(function (item) { return item.title }), ["Secret note", "Discord"])
 assert.strictEqual(Model.itemKey(summaryItems[0]), "share-1/item-gh")
 
 

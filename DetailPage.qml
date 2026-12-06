@@ -5,9 +5,10 @@ import qs.Commons
 import qs.Ui
 import "Model.js" as Model
 
-// Item inspector: hero, quick actions, live 2FA and every field, keyboard first.
+// Item inspector: quick actions, live 2FA and every field, keyboard first. The
+// item's icon, title and type line are in the panel header.
 //   ↑↓ field · ↵ copy field · Space reveal · c password · u username · t 2FA
-//   Ctrl+O website · Esc/← back
+//   p or Ctrl+P pin · Ctrl+O website · Esc/← back
 FocusScope {
   id: root
 
@@ -41,16 +42,26 @@ FocusScope {
   readonly property bool hasPassword: Model.primaryCopyField(item) !== ""
   readonly property bool hasUser: !!item && String(item.username || item.email || "") !== ""
   readonly property bool hasTotp: (!!item && item.hasTotp === true) || (!!inspector && inspector.hasTotp === true)
-  readonly property string website: Model.primaryUrl(item)
   readonly property var liveTotp: Model.liveCode(pass.liveCodes, item, pass.now)
   readonly property string totpCode: {
     var codes = pass.totpCodes || {}
     return String(codes.totp || (liveTotp ? liveTotp.code : ""))
   }
+  // Weak in the urgent colour, then calmer as it gets stronger; never the accent,
+  // which a monochrome theme cannot tell apart from body text.
+  function strengthColor(level) {
+    if (level <= 0) return panel.urgent
+    if (level === 1) return Util.mix(panel.urgent, panel.foreground, 0.5)
+    return panel.dim
+  }
+
   readonly property int totpPeriod: liveTotp && liveTotp.period > 0 ? liveTotp.period : 30
   readonly property int totpRemaining: liveTotp ? liveTotp.remaining : Model.totpSecondsRemaining(pass.now, totpPeriod)
 
-  onItemChanged: {
+  // Reset only for a different item: pinning or using this one replaces the
+  // object but must not hide what was revealed or jump the scroll position.
+  readonly property string itemIdentity: Model.itemKey(item)
+  onItemIdentityChanged: {
     fieldCursor = -1
     revealed = ({})
     scroller.contentY = 0
@@ -87,6 +98,10 @@ FocusScope {
       if (code !== "") pass.copyText(code, "2FA code", true)
       return
     }
+    if (field.kind === "passkey") {
+      pass.copyText(field.value, "Passkey domain", false)
+      return
+    }
     var name = String(field.field || "")
     if (name !== "") pass.copyField(item, name, String(field.label || Model.fieldLabel(name)))
     else if (String(field.value || "") !== "") pass.copyText(field.value, String(field.label || "Value"), field.kind === "secret")
@@ -105,6 +120,8 @@ FocusScope {
       if (code !== "") panel.fillText(code, "2FA code")
       return
     }
+    // A passkey signs in through the authenticator; its domain is only worth copying.
+    if (field.kind === "passkey") return copyField(field)
     var name = String(field.field || "")
     if (name !== "") panel.fillField(item, name, String(field.label || Model.fieldLabel(name)))
     else if (String(field.value || "") !== "") panel.fillText(field.value, String(field.label || "Value"))
@@ -151,6 +168,8 @@ FocusScope {
       if (fieldCursor >= 0) toggleReveal(fields[fieldCursor])
     } else if (ctrl && event.key === Qt.Key_O) {
       panel.openWebsite(item)
+    } else if ((ctrl && event.key === Qt.Key_P) || (!ctrl && event.text === "p")) {
+      panel.togglePin(item)
     } else if (!ctrl && event.text === "c" && hasPassword) {
       panel.copy(item, "password")
     } else if (!ctrl && event.text === "f" && hasPassword && panel.canAutofill) {
@@ -185,124 +204,48 @@ FocusScope {
       width: scroller.width
       spacing: Style.space(12)
 
-      // Hero.
+      // One clear primary action; the rows below copy everything else.
       RowLayout {
         width: parent.width
-        spacing: Style.space(12)
-
-        Favicon {
-          item: root.item
-          active: panel.opened
-          size: Style.space(42)
-          foreground: panel.foreground
-          fontFamily: panel.fontFamily
-        }
-
-        ColumnLayout {
-          Layout.fillWidth: true
-          spacing: Style.space(2)
-
-          Text {
-            Layout.fillWidth: true
-            text: root.item ? String(root.item.title || "Untitled") : ""
-            textFormat: Text.PlainText
-            color: panel.foreground
-            font.family: panel.fontFamily
-            font.pixelSize: Style.font.title + 1
-            font.bold: true
-            elide: Text.ElideRight
-          }
-
-          Text {
-            Layout.fillWidth: true
-            text: root.item
-              ? [Model.itemTypeLabel(root.item.itemType), String(root.item.vaultName || "")].filter(function(s) { return s !== "" }).join(" · ")
-              : ""
-            textFormat: Text.PlainText
-            color: panel.dim
-            font.family: panel.fontFamily
-            font.pixelSize: Style.font.caption
-            elide: Text.ElideRight
-          }
-
-          Text {
-            Layout.fillWidth: true
-            visible: root.website !== ""
-            text: Model.displayHost(root.website) + "  󰏌"
-            textFormat: Text.PlainText
-            color: siteMouse.containsMouse ? panel.foreground : Util.mix(panel.foreground, panel.accent, 0.35)
-            font.family: panel.fontFamily
-            font.pixelSize: Style.font.caption
-            font.underline: siteMouse.containsMouse
-            elide: Text.ElideRight
-
-            MouseArea {
-              id: siteMouse
-              anchors.fill: parent
-              hoverEnabled: true
-              cursorShape: Qt.PointingHandCursor
-              onClicked: panel.openWebsite(root.item)
-            }
-          }
-        }
-      }
-
-      // Quick actions.
-      Flow {
-        width: parent.width
+        visible: root.hasPassword
         spacing: Style.spacing.md
 
         Button {
-          visible: root.hasPassword && panel.canAutofill
-          text: root.hasUser && !panel.targetIsTerminal ? "Fill login" : "Fill"
-          iconText: "󰌋"
-          tooltipText: root.hasUser && !panel.targetIsTerminal ? "Fill username & password" : "Fill password (f)"
+          readonly property bool login: root.hasUser && !panel.targetIsTerminal
+          Layout.fillWidth: true
+          text: panel.canAutofill ? (login ? "Fill login" : "Fill password") : "Copy password"
+          iconText: panel.canAutofill ? "󰌋" : "󰆏"
+          tooltipText: panel.canAutofill
+            ? (login ? "Fill username and password into " + panel.targetLabel : "Fill the password into " + panel.targetLabel)
+            : "Copy password (c)"
           selected: true
           bordered: true
           foreground: panel.foreground
           fontFamily: panel.fontFamily
-          onClicked: panel.fill(root.item, root.hasUser && !panel.targetIsTerminal ? "login" : "password")
+          verticalPadding: Style.space(7)
+          onClicked: panel.canAutofill
+            ? panel.fill(root.item, login ? "login" : "password")
+            : panel.copy(root.item, "password")
         }
         Button {
-          visible: root.hasPassword
-          text: "Password"
+          visible: panel.canAutofill
           iconText: "󰆏"
           tooltipText: "Copy password (c)"
-          selected: !panel.canAutofill
           bordered: true
           foreground: panel.foreground
           fontFamily: panel.fontFamily
+          verticalPadding: Style.space(7)
           onClicked: panel.copy(root.item, "password")
         }
         Button {
           visible: root.hasUser
-          text: "Username"
           iconText: "󰀄"
           tooltipText: "Copy username (u)"
           bordered: true
           foreground: panel.foreground
           fontFamily: panel.fontFamily
+          verticalPadding: Style.space(7)
           onClicked: panel.copy(root.item, "username")
-        }
-        Button {
-          visible: root.hasTotp
-          text: "2FA"
-          iconText: "󰦯"
-          tooltipText: panel.canAutofill ? "Fill 2FA code" : "Copy 2FA code (t)"
-          bordered: true
-          foreground: panel.foreground
-          fontFamily: panel.fontFamily
-          onClicked: panel.canAutofill ? panel.fillCode(root.item) : root.copyTotp()
-        }
-        Button {
-          visible: root.website !== ""
-          text: "Open"
-          iconText: "󰏌"
-          tooltipText: "Open website (Ctrl+O)"
-          bordered: true
-          foreground: panel.foreground
-          fontFamily: panel.fontFamily
-          onClicked: panel.openWebsite(root.item)
         }
       }
 
@@ -328,13 +271,11 @@ FocusScope {
             Layout.fillWidth: true
             spacing: 0
             Text {
-              text: "2FA CODE"
+              text: "2FA code"
               textFormat: Text.PlainText
               color: panel.dim
               font.family: panel.fontFamily
               font.pixelSize: Style.font.caption
-              font.bold: true
-              font.letterSpacing: 1
             }
             Text {
               text: root.totpCode !== "" ? Model.formatCode(root.totpCode) : "··· ···"
@@ -386,8 +327,8 @@ FocusScope {
         SequentialAnimation on opacity {
           running: pass.inspecting && root.visible && Style.duration(650) > 0
           loops: Animation.Infinite
-          NumberAnimation { from: 0.35; to: 1; duration: Style.duration(650); easing.type: Easing.OutCubic }
-          NumberAnimation { from: 1; to: 0.35; duration: Style.duration(650); easing.type: Easing.OutCubic }
+          NumberAnimation { from: 0.35; to: 1; duration: Style.duration(650); easing.type: Easing.InOutSine }
+          NumberAnimation { from: 1; to: 0.35; duration: Style.duration(650); easing.type: Easing.InOutSine }
         }
       }
 
@@ -399,7 +340,9 @@ FocusScope {
         Column {
           id: sectionColumn
           required property var modelData
+          required property int index
           readonly property int offset: modelData.offset
+          readonly property string heading: Model.sectionHeaderFor(root.inspector, index, modelData.title)
           function rowAt(i) { return rowRepeater.itemAt(i) }
 
           width: content.width
@@ -407,8 +350,10 @@ FocusScope {
 
           PanelSectionHeader {
             width: parent.width
-            visible: sectionColumn.modelData.title !== ""
-            text: sectionColumn.modelData.title.toUpperCase()
+            visible: sectionColumn.heading !== ""
+            text: sectionColumn.heading
+            leftPadding: Style.space(4)
+            bottomPadding: Style.space(2)
             foreground: panel.foreground
             fontFamily: panel.fontFamily
           }
@@ -423,7 +368,11 @@ FocusScope {
               required property int index
               readonly property int flatIndex: sectionColumn.offset + index
               readonly property bool secret: modelData.kind === "secret"
+              readonly property bool passkey: modelData.kind === "passkey"
               readonly property bool multiline: modelData.kind === "note" || (secret && root.isRevealed(modelData))
+              // Scored in memory, and only while the password itself is on screen.
+              readonly property var strength: secret && root.isRevealed(modelData) && Model.isPasswordField(modelData)
+                ? Model.passwordStrength(modelData.value) : null
 
               width: content.width
               foreground: panel.foreground
@@ -451,12 +400,32 @@ FocusScope {
                   Layout.fillWidth: true
                   spacing: Style.space(1)
 
-                  Text {
-                    text: String(fieldRow.modelData.label || "")
-                    textFormat: Text.PlainText
-                    color: panel.dim
-                    font.family: panel.fontFamily
-                    font.pixelSize: Style.font.caption
+                  RowLayout {
+                    Layout.fillWidth: true
+                    // A label that repeats its section ("Note" under Note) is noise.
+                    visible: String(fieldRow.modelData.label || "") !== sectionColumn.modelData.title
+                      && String(fieldRow.modelData.label || "") + "s" !== sectionColumn.modelData.title
+                    spacing: Style.space(6)
+
+                    Text {
+                      Layout.fillWidth: true
+                      Layout.maximumWidth: Math.ceil(implicitWidth)
+                      text: String(fieldRow.modelData.label || "")
+                      textFormat: Text.PlainText
+                      color: panel.dim
+                      font.family: panel.fontFamily
+                      font.pixelSize: Style.font.caption
+                      elide: Text.ElideRight
+                    }
+                    Text {
+                      visible: fieldRow.strength !== null && fieldRow.strength.label !== ""
+                      text: fieldRow.strength ? "· " + fieldRow.strength.label : ""
+                      textFormat: Text.PlainText
+                      color: fieldRow.strength ? root.strengthColor(fieldRow.strength.level) : panel.dim
+                      font.family: panel.fontFamily
+                      font.pixelSize: Style.font.caption
+                    }
+                    Item { Layout.fillWidth: true }
                   }
                   Text {
                     Layout.fillWidth: true
@@ -471,6 +440,16 @@ FocusScope {
                   }
                 }
 
+                Text {
+                  visible: fieldRow.passkey
+                  Layout.alignment: Qt.AlignVCenter
+                  Layout.rightMargin: Style.space(2)
+                  text: "󰈷"
+                  textFormat: Text.PlainText
+                  color: panel.dim
+                  font.family: panel.fontFamily
+                  font.pixelSize: Style.font.icon
+                }
                 PanelActionButton {
                   visible: fieldRow.secret
                   iconText: root.isRevealed(fieldRow.modelData) ? "󰈉" : "󰈈"
@@ -479,7 +458,9 @@ FocusScope {
                   fontFamily: panel.fontFamily
                   onClicked: root.toggleReveal(fieldRow.modelData)
                 }
+                // Shown on the row under the cursor; clicking any row copies it anyway.
                 PanelActionButton {
+                  opacity: fieldRow.hasCursor ? 1 : 0
                   iconText: "󰆏"
                   tooltipText: "Copy (↵)"
                   foreground: panel.foreground

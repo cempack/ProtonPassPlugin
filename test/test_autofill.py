@@ -7,6 +7,7 @@ import json
 import os
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -794,8 +795,8 @@ class PerformFillSafetyTests(unittest.TestCase):
             self.assertNotIn("capture_output", kwargs)
 
         # Trailing newline / CRLF differences must still match hash so secret is always cleared/restored!
-        h_with_nl = autofill.hash_clipboard_bytes("pàsswörd€\nline2\n".encode("utf-8"))
-        h_without_nl = autofill.hash_clipboard_bytes("pàsswörd€\r\nline2".encode("utf-8"))
+        h_with_nl = autofill.hash_clipboard_bytes("pàsswörd€\nline2\n".encode())
+        h_without_nl = autofill.hash_clipboard_bytes("pàsswörd€\r\nline2".encode())
         self.assertEqual(h_with_nl, h_without_nl)
 
         # If user copied an image mid-fill (clipboard_sha256=="" and no sensitive hint), do not overwrite!
@@ -846,6 +847,264 @@ class PerformFillSafetyTests(unittest.TestCase):
             val, status = autofill.fetch_field_secret("pass-cli", "bad/share", "item1", "password")
         self.assertEqual((val, status), ("", "error"))
         cli_mock.assert_not_called()
+
+
+def _item_doc(**login) -> str:
+    return json.dumps({"item": {"id": "item1", "share_id": "share1", "content": {
+        "title": "GitHub", "note": "the note",
+        "content": {"Login": dict({"username": "octo", "email": "octo@example.com", "password": "s3cr3t!"}, **login)},
+        "extra_fields": [{"name": "API token", "content": {"Hidden": "tok"}}],
+    }}})
+
+
+class FastFetchTests(unittest.TestCase):
+    def setUp(self):
+        autofill._item_docs.clear()
+        self.addCleanup(autofill._item_docs.clear)
+
+    def _cli(self, responses):
+        calls = []
+
+        def run_cli(cli, args, timeout=None):
+            calls.append(list(args))
+            return responses(args)
+
+        return calls, mock.patch.object(autofill.fetch, "run_cli", side_effect=run_cli)
+
+    def test_fields_come_from_one_json_read_with_ids_joined_to_their_flags(self):
+        calls, patch = self._cli(lambda args: mock.Mock(returncode=0, stdout=_item_doc(), stderr=""))
+        with patch:
+            self.assertEqual(autofill.fetch_field_secret("pass-cli", "-share", "-item", "password"), ("s3cr3t!", "ready"))
+            self.assertEqual(autofill.fetch_field_secret("pass-cli", "-share", "-item", "username"), ("octo", "ready"))
+            self.assertEqual(autofill.fetch_field_secret("pass-cli", "-share", "-item", "note"), ("the note", "ready"))
+        self.assertEqual(calls, [["item", "view", "--share-id=-share", "--item-id=-item", "--output", "json"]])
+
+    def test_extra_fields_fall_back_to_the_uri_and_known_empty_fields_do_not(self):
+        def responses(args):
+            if "--output" in args:
+                return mock.Mock(returncode=0, stdout=_item_doc(username=""), stderr="")
+            return mock.Mock(returncode=0, stdout="from-uri\n", stderr="")
+
+        calls, patch = self._cli(responses)
+        with patch:
+            self.assertEqual(autofill.fetch_field_secret("pass-cli", "s", "i", "API token"), ("from-uri", "ready"))
+            self.assertEqual(autofill.fetch_field_secret("pass-cli", "s", "i", "token"), ("from-uri", "ready"))
+            self.assertEqual(autofill.fetch_field_secret("pass-cli", "s", "i", "username"), ("", "ready"))
+        self.assertEqual(calls[0], ["item", "view", "pass://s/i/API token"], "a field with a space never takes the JSON path")
+        self.assertIn(["item", "view", "pass://s/i/token"], calls, "a field the item type does not have is left to pass-cli")
+        self.assertNotIn(["item", "view", "pass://s/i/username"], calls, "an empty field is known to be empty")
+
+    def test_session_errors_stop_at_the_first_call(self):
+        calls, patch = self._cli(lambda args: mock.Mock(returncode=1, stdout="", stderr="Error: not logged in"))
+        with patch:
+            self.assertEqual(autofill.fetch_field_secret("pass-cli", "s", "i", "password"), ("", "unauthenticated"))
+        self.assertEqual(len(calls), 1)
+
+    def test_malformed_json_falls_back_instead_of_failing(self):
+        def responses(args):
+            if "--output" in args:
+                return mock.Mock(returncode=0, stdout="not json", stderr="")
+            return mock.Mock(returncode=0, stdout="pw\n", stderr="")
+
+        calls, patch = self._cli(responses)
+        with patch:
+            self.assertEqual(autofill.fetch_field_secret("pass-cli", "s", "i", "password"), ("pw", "ready"))
+        self.assertEqual(len(calls), 2)
+
+    def test_copy_writes_the_field_sensitively_and_never_returns_it(self):
+        written = []
+        calls, patch = self._cli(lambda args: mock.Mock(returncode=0, stdout=_item_doc(), stderr=""))
+        with patch, mock.patch.object(autofill, "set_sensitive_clipboard", side_effect=lambda v: written.append(v) or True):
+            result = autofill.perform_copy({"cli": "pass-cli", "shareId": "s", "itemId": "i", "field": "password"})
+        self.assertEqual(result, {"ok": True, "status": "copied"})
+        self.assertEqual(written, ["s3cr3t!"])
+        self.assertNotIn("s3cr3t!", json.dumps(result))
+
+    def test_copy_reports_missing_items_empty_fields_and_session_state(self):
+        self.assertFalse(autofill.perform_copy({"shareId": "", "itemId": "i"})["ok"])
+        _, patch = self._cli(lambda args: mock.Mock(returncode=1, stdout="", stderr="session is locked"))
+        with patch, mock.patch.object(autofill, "set_sensitive_clipboard") as clip:
+            result = autofill.perform_copy({"shareId": "s", "itemId": "i", "field": "password"})
+        self.assertEqual(result["status"], "locked")
+        clip.assert_not_called()
+        autofill._item_docs.clear()
+        _, patch = self._cli(lambda args: mock.Mock(returncode=0, stdout=_item_doc(password=""), stderr=""))
+        with patch, mock.patch.object(autofill, "set_sensitive_clipboard") as clip:
+            self.assertEqual(autofill.perform_copy({"shareId": "s", "itemId": "i", "field": "password"})["status"], "empty")
+        clip.assert_not_called()
+
+    def test_time_spent_reading_the_secret_counts_toward_the_settle_wait(self):
+        win = {"address": "0xabc", "class": "discord", "tags": []}
+        clock = [100.0]
+        sleeps = []
+
+        def slow_fetch(*_a):
+            clock[0] += 0.5
+            return "pw", "ready"
+
+        def fake_sleep(sec):
+            sleeps.append(round(sec, 3))
+            clock[0] += sec
+
+        with (
+            mock.patch.object(autofill.time, "monotonic", side_effect=lambda: clock[0]),
+            mock.patch.object(autofill.time, "sleep", side_effect=fake_sleep),
+            mock.patch.object(autofill, "fetch_field_secret", side_effect=slow_fetch),
+            mock.patch.object(autofill, "query_active_window", return_value=win),
+            mock.patch.object(autofill, "save_clipboard", return_value=None),
+            mock.patch.object(autofill, "restore_clipboard"),
+            mock.patch.object(autofill, "paste_chunk", return_value=(True, "h")),
+        ):
+            result = autofill.perform_fill({"targetAddress": "0xabc", "mode": "password", "shareId": "s", "itemId": "i", "waitMs": 140})
+        self.assertTrue(result["ok"])
+        self.assertNotIn(0.14, sleeps, "the 140 ms settle wait is skipped after a 500 ms fetch")
+
+        clock[0] = 200.0
+        sleeps.clear()
+        with (
+            mock.patch.object(autofill.time, "monotonic", side_effect=lambda: clock[0]),
+            mock.patch.object(autofill.time, "sleep", side_effect=fake_sleep),
+            mock.patch.object(autofill, "query_active_window", return_value=win),
+            mock.patch.object(autofill, "save_clipboard", return_value=None),
+            mock.patch.object(autofill, "restore_clipboard"),
+            mock.patch.object(autofill, "paste_chunk", return_value=(True, "h")),
+        ):
+            autofill.perform_fill({"targetAddress": "0xabc", "mode": "text", "value": "123456", "waitMs": 140})
+        self.assertEqual(sleeps[0], 0.14, "an inline value still waits for the overlay to unmap")
+
+
+class InProcessQueryTests(unittest.TestCase):
+    def test_active_window_uses_the_compositor_socket_and_falls_back_to_hyprctl(self):
+        with (
+            mock.patch.object(autofill, "hyprland_request", return_value='{"address": "0x1", "class": "discord"}') as request,
+            mock.patch.object(autofill.subprocess, "run") as run,
+        ):
+            self.assertEqual(autofill.query_active_window()["class"], "discord")
+        request.assert_called_once_with("j/activewindow")
+        run.assert_not_called()
+
+        for broken in (None, "not json", "[1, 2]"):
+            with (
+                mock.patch.object(autofill, "hyprland_request", return_value=broken),
+                mock.patch.object(autofill.subprocess, "run", return_value=mock.Mock(returncode=0, stdout='{"address": "0x2"}')) as run,
+            ):
+                self.assertEqual(autofill.query_active_window(), {"address": "0x2"}, broken)
+            self.assertEqual(run.call_args.args[0], ["hyprctl", "activewindow", "-j"])
+
+    def test_socket_request_needs_an_instance_and_survives_a_missing_socket(self):
+        with mock.patch.dict(os.environ, {"HYPRLAND_INSTANCE_SIGNATURE": ""}):
+            self.assertIsNone(autofill.hyprland_request("j/activewindow"))
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {"HYPRLAND_INSTANCE_SIGNATURE": "sig", "XDG_RUNTIME_DIR": td}):
+            self.assertEqual(autofill.hyprland_request_socket_path(), os.path.join(td, "hypr", "sig", ".socket.sock"))
+            self.assertIsNone(autofill.hyprland_request("j/activewindow"))
+
+    def test_fcitx_prefers_the_in_process_call_and_only_spawns_gdbus_without_gi(self):
+        debug = "IC [abc] program:discord frontend:wayland cap:8 focus:1"
+        with (
+            mock.patch.object(autofill, "_fcitx_debug_info_inprocess", return_value=debug),
+            mock.patch.object(autofill.subprocess, "run") as run,
+        ):
+            ic = autofill.query_fcitx_focused()
+        self.assertTrue(ic["isPassword"])
+        run.assert_not_called()
+
+        # gi is importable but fcitx5 did not answer: no subprocess, try again next poll.
+        with (
+            mock.patch.object(autofill, "_fcitx_debug_info_inprocess", return_value=None),
+            mock.patch.object(autofill, "_fcitx_bus_failed", False),
+            mock.patch.object(autofill.subprocess, "run") as run,
+        ):
+            self.assertIsNone(autofill.query_fcitx_focused())
+        run.assert_not_called()
+
+        with (
+            mock.patch.object(autofill, "_fcitx_debug_info_inprocess", return_value=None),
+            mock.patch.object(autofill, "_fcitx_bus_failed", True),
+            mock.patch.object(autofill.subprocess, "run", return_value=mock.Mock(returncode=0, stdout="('" + debug + "',)")) as run,
+        ):
+            self.assertTrue(autofill.query_fcitx_focused()["isPassword"])
+        self.assertEqual(run.call_args.args[0][0], "gdbus")
+
+
+class LoginFormDetectionTests(unittest.TestCase):
+    PLAIN_IC = {"isPassword": False, "isEmail": False, "isSensitive": False, "isDigit": False, "isMultiline": False, "isTerminal": False}
+
+    def test_a_text_field_beside_a_password_field_is_the_login_half_of_a_form(self):
+        atspi = {"role": "entry", "label": "", "editable": True, "formHasPassword": True}
+        self.assertEqual(autofill.classify_field_kind(self.PLAIN_IC, atspi, False, False), ("login-text", "form"))
+        self.assertEqual(autofill.classify_field_kind(None, atspi, False, False), ("login-text", "form"))
+        self.assertEqual(
+            autofill.classify_field_kind(dict(self.PLAIN_IC, isDigit=True), atspi, False, False), ("otp", "dialog"),
+            "a digits-only field beside a password field is a code",
+        )
+
+    def test_labels_and_explicit_caps_still_win_over_the_form_signal(self):
+        form = {"role": "entry", "editable": True, "formHasPassword": True}
+        self.assertEqual(autofill.classify_field_kind(self.PLAIN_IC, dict(form, label="Search"), False, False), ("non-auth", "none"))
+        self.assertEqual(autofill.classify_field_kind(self.PLAIN_IC, dict(form, label="Write a message"), False, False), ("non-auth", "none"))
+        self.assertEqual(autofill.classify_field_kind(self.PLAIN_IC, dict(form, label="Email"), False, False), ("email", "explicit"))
+        self.assertEqual(autofill.classify_field_kind(self.PLAIN_IC, dict(form, label="2FA code"), False, False), ("otp", "explicit"))
+        self.assertEqual(autofill.classify_field_kind(dict(self.PLAIN_IC, isPassword=True), dict(form, label=""), False, False), ("password", "explicit"))
+        self.assertEqual(autofill.classify_field_kind(dict(self.PLAIN_IC, isMultiline=True), dict(form, label=""), False, False), ("multiline", "generic"))
+        self.assertEqual(autofill.classify_field_kind(self.PLAIN_IC, dict(form, label="", role="label", editable=False), False, False)[0], "text")
+        self.assertEqual(autofill.classify_field_kind(self.PLAIN_IC, dict(form, label=""), True, False)[0], "terminal", "never in a terminal")
+
+    def test_smart_mode_prompts_on_form_fields_outside_editors_and_terminals(self):
+        state = {"eligible": True, "field": {"active": True, "kind": "login-text", "confidence": "form"}}
+        self.assertTrue(field_watch.should_prompt(state, "smart"))
+        self.assertTrue(field_watch.should_prompt(state, "all"))
+        self.assertFalse(field_watch.should_prompt(state, "password"), "password mode stays strict")
+        self.assertFalse(field_watch.should_prompt(dict(state, isEditor=True), "smart"))
+        self.assertFalse(field_watch.should_prompt(dict(state, isTerminal=True), "smart"))
+        self.assertFalse(field_watch.should_prompt(dict(state, eligible=False), "smart"), "browsers stay excluded")
+
+    def test_form_search_is_bounded_and_finds_a_sibling_password_field(self):
+        class Node:
+            def __init__(self, role, children=(), parent=None):
+                self.role, self.children, self.parent = role, list(children), parent
+                for child in self.children:
+                    child.parent = self
+
+            def get_role_name(self):
+                return self.role
+
+            def get_child_count(self):
+                return len(self.children)
+
+            def get_child_at_index(self, idx):
+                return self.children[idx]
+
+            def get_parent(self):
+                return self.parent
+
+        focused = Node("entry")
+        Node("frame", [Node("panel", [Node("form", [Node("label"), focused, Node("filler", [Node("password text")])])])])
+        far = time.monotonic() + 5
+        self.assertTrue(autofill._form_has_password_field(focused, far))
+
+        lonely = Node("entry")
+        Node("frame", [Node("panel", [Node("form", [lonely, Node("push button")])])])
+        self.assertFalse(autofill._form_has_password_field(lonely, far))
+
+        only_self = Node("password text")
+        Node("frame", [Node("form", [only_self])])
+        self.assertFalse(autofill._form_has_password_field(only_self, far), "the focused field does not count as its own sibling")
+
+        elsewhere = Node("entry")
+        Node("application", [Node("frame", [Node("panel", [elsewhere])]), Node("frame", [Node("password text")])])
+        self.assertFalse(autofill._form_has_password_field(elsewhere, far), "another window's password field is not this form")
+
+        wide = Node("entry")
+        Node("frame", [Node("form", [wide] + [Node("label") for _ in range(400)] + [Node("password text")])])
+        self.assertFalse(autofill._form_has_password_field(wide, far), "a huge container is not walked to the end")
+        self.assertFalse(autofill._form_has_password_field(focused, time.monotonic() - 1), "an expired deadline stops the walk")
+
+    def test_polling_is_fast_only_where_it_is_cheap(self):
+        self.assertEqual(field_watch.poll_interval_for({"eligible": True, "show": False}, 0.12, True), 0.12)
+        self.assertEqual(field_watch.poll_interval_for({"eligible": True, "show": True}, 0.12, True), 0.12)
+        self.assertGreaterEqual(field_watch.poll_interval_for({"eligible": False}, 0.12, True), 2.5)
+        self.assertGreaterEqual(field_watch.poll_interval_for({"eligible": True, "show": True}, 0.12, False), 0.45, "hyprctl fallback polls slowly")
+        self.assertGreaterEqual(field_watch.poll_interval_for(None, 0.12, False), 0.45)
 
 
 if __name__ == "__main__":

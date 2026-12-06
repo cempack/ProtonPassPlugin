@@ -10,6 +10,10 @@ User presence & verification (UP/UV):
     prompt in parallel while emitting CTAPHID_KEEPALIVE(UPNEEDED) every 100ms.
   - Touching the enrolled fingerprint sensor or clicking Confirm in the Omarchy
     floating bar approves the sign-in; Cancel or CTAPHID_CANCEL aborts cleanly.
+
+Client commands for the running daemon (they only talk to its private socket):
+  --reply JSON   answer a pending confirmation prompt
+  --refresh      rebuild the passkey index now, e.g. right after a vault sync
 """
 
 from __future__ import annotations
@@ -17,6 +21,7 @@ from __future__ import annotations
 import argparse
 import base64
 import errno
+import hashlib
 import json
 import os
 import select
@@ -29,11 +34,78 @@ import sys
 import threading
 import time
 import uuid
-from typing import Any, Callable
+from typing import Any
+from collections.abc import Callable
 
-from fido2 import cbor
 
-import passkey_store
+def runtime_socket_path() -> str:
+    xdg = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+    return os.path.join(xdg, "omarchy-proton-pass-fido2.sock")
+
+
+# ── Client commands (socket only; no crypto imports) ──────────────────────────
+
+
+def send_socket_message(message: dict[str, Any], sock_path: str | None = None) -> None:
+    raw = json.dumps(message, separators=(",", ":")).encode("utf-8")
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+        s.settimeout(2.0)
+        s.connect(sock_path or runtime_socket_path())
+        s.sendall(raw)
+
+
+def send_reply(payload_json: str, sock_path: str | None = None) -> int:
+    try:
+        data = json.loads(payload_json)
+        if not isinstance(data, dict):
+            return 1
+        send_socket_message(data, sock_path)
+        return 0
+    except Exception as exc:
+        print(f"passkey_uhid --reply error: {exc}", file=sys.stderr)
+        return 1
+
+
+def send_refresh(sock_path: str | None = None) -> int:
+    """Ask the running daemon to rebuild its passkey index.
+
+    A machine without the authenticator set up has no socket; that is not an
+    error, so every vault sync can call this unconditionally.
+    """
+    try:
+        # The id matches no prompt, so a daemon older than this command ignores it.
+        send_socket_message({"id": "refresh", "action": "refresh"}, sock_path)
+    except (FileNotFoundError, ConnectionRefusedError):
+        return 0
+    except OSError as exc:
+        print(f"passkey_uhid --refresh error: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
+def client_command(argv: list[str]) -> int | None:
+    """Run --reply / --refresh, or return None when argv asks for the daemon."""
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument("--reply", default="")
+    parser.add_argument("--refresh", action="store_true")
+    args, _ = parser.parse_known_args(argv)
+    if args.reply:
+        return send_reply(args.reply)
+    if args.refresh:
+        return send_refresh()
+    return None
+
+
+if __name__ == "__main__":
+    # Answer client commands before importing the crypto stack: they run after
+    # every vault sync and must stay fast and work without the daemon's deps.
+    _client_status = client_command(sys.argv[1:])
+    if _client_status is not None:
+        raise SystemExit(_client_status)
+
+from fido2 import cbor  # noqa: E402
+
+import passkey_store  # noqa: E402
 
 # ── Linux /dev/uhid ABI (<linux/uhid.h>, packed 4380-byte uhid_event) ─────────
 
@@ -129,11 +201,6 @@ CTAP2_ERR_NOT_ALLOWED = 0x30
 
 CONFIRM_TIMEOUT_S = 60.0
 KEEPALIVE_INTERVAL_S = 0.1
-
-
-def runtime_socket_path() -> str:
-    xdg = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
-    return os.path.join(xdg, "omarchy-proton-pass-fido2.sock")
 
 
 def pack_uhid_create2(
@@ -259,8 +326,13 @@ def _notify_omarchy_shell(method: str, payload: dict[str, Any] | None = None) ->
 class UserConfirmationBroker:
     """Coordinates Omarchy UI confirmation + fprintd-verify over a local socket."""
 
-    def __init__(self, sock_path: str | None = None) -> None:
+    def __init__(
+        self,
+        sock_path: str | None = None,
+        on_refresh: Callable[[], None] | None = None,
+    ) -> None:
         self._sock_path = sock_path or runtime_socket_path()
+        self._on_refresh = on_refresh
         self._lock = threading.Lock()
         self._pending: dict[str, tuple[threading.Event, list[dict[str, Any]]]] = {}
         self._server: socket.socket | None = None
@@ -274,8 +346,11 @@ class UserConfirmationBroker:
         except OSError:
             pass
         srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        os.umask(0o077)
-        srv.bind(self._sock_path)
+        previous_umask = os.umask(0o077)
+        try:
+            srv.bind(self._sock_path)
+        finally:
+            os.umask(previous_umask)
         os.chmod(self._sock_path, 0o600)
         srv.listen(8)
         srv.settimeout(0.5)
@@ -301,7 +376,7 @@ class UserConfirmationBroker:
         while not self._stop.is_set():
             try:
                 conn, _ = self._server.accept()
-            except socket.timeout:
+            except TimeoutError:
                 continue
             except OSError:
                 break
@@ -321,6 +396,11 @@ class UserConfirmationBroker:
                     pass
 
     def _deliver(self, msg: dict[str, Any]) -> None:
+        if str(msg.get("action") or "").lower() == "refresh":
+            # Never a confirmation answer: it must not resolve a pending prompt.
+            if self._on_refresh is not None:
+                self._on_refresh()
+            return
         req_id = str(msg.get("id") or "")
         with self._lock:
             slot = self._pending.get(req_id)
@@ -351,12 +431,35 @@ class UserConfirmationBroker:
         fp_done = threading.Event()
         fp_matched = [False]
         fp_stop = threading.Event()
+        # Set once the bar gave a final answer; a "select" message is not one.
+        ui_answered = threading.Event()
+        known_ids = {m.credential_id for m in matches}
+        # The account showing in the bar; a fingerprint touch signs in with it.
+        selected_cid: bytes | None = matches[0].credential_id if matches else None
+
+        def decode_credential_id(msg: dict[str, Any]) -> bytes | None:
+            cid_b64 = str(msg.get("credentialId") or "")
+            if not cid_b64:
+                return None
+            try:
+                decoded = base64.urlsafe_b64decode(cid_b64 + "=" * (-len(cid_b64) % 4))
+            except Exception:
+                return None
+            return decoded if decoded in known_ids else None
+
+        def fingerprint_ended(status: str) -> None:
+            # The reader is no longer waiting for a touch; the bar stops pulsing
+            # and the request stays open for a click on "Use passkey".
+            _notify_omarchy_shell(
+                "passkeyStatus",
+                {"id": req_id, "status": status, "fingerprint": False},
+            )
 
         def run_fingerprint() -> None:
             nonlocal fp_proc
             # Allow up to 3 fingerprint attempts while the request stays active.
             for attempt in range(3):
-                if fp_stop.is_set() or cancel_event.is_set() or ui_event.is_set():
+                if fp_stop.is_set() or cancel_event.is_set() or ui_answered.is_set():
                     return
                 try:
                     proc = subprocess.Popen(
@@ -367,25 +470,29 @@ class UserConfirmationBroker:
                     )
                     fp_proc = proc
                 except OSError:
+                    fingerprint_ended("Fingerprint unavailable")
                     return
                 try:
                     out, _ = proc.communicate(timeout=timeout_s)
                 except subprocess.TimeoutExpired:
                     proc.kill()
+                    proc.wait()
                     return
-                if fp_stop.is_set() or cancel_event.is_set() or ui_event.is_set():
+                if fp_stop.is_set() or cancel_event.is_set() or ui_answered.is_set():
                     return
                 if proc.returncode == 0 and "verify-match" in (out or ""):
                     fp_matched[0] = True
                     fp_done.set()
                     return
-                if attempt < 2 and "verify-no-match" in (out or ""):
+                no_match = "verify-no-match" in (out or "")
+                if attempt < 2 and no_match:
                     _notify_omarchy_shell(
                         "passkeyStatus",
-                        {"id": req_id, "status": "Fingerprint did not match — try again"},
+                        {"id": req_id, "status": "No match — try again"},
                     )
                     time.sleep(0.2)
                     continue
+                fingerprint_ended("Fingerprint not recognised" if no_match else "Fingerprint unavailable")
                 return
 
         accounts = [m.to_ui_dict() for m in matches]
@@ -398,6 +505,8 @@ class UserConfirmationBroker:
                 "accounts": accounts,
                 "hasFingerprint": use_fp,
                 "isSelection": is_selection,
+                # This daemon follows {"action": "select"} messages from the bar.
+                "selectable": True,
             },
         )
 
@@ -413,30 +522,34 @@ class UserConfirmationBroker:
                 if cancel_event.is_set():
                     result = ConfirmResult(approved=False, cancelled=True)
                     break
-                if fp_done.is_set() and fp_matched[0]:
-                    result = ConfirmResult(
-                        approved=True,
-                        credential_id=matches[0].credential_id if matches else None,
-                        uv=True,
-                    )
-                    break
                 if ui_event.is_set():
-                    msg = ui_box[-1] if ui_box else {}
-                    action = str(msg.get("action") or "").lower()
-                    if action == "approve":
-                        chosen_cid: bytes | None = None
-                        cid_b64 = str(msg.get("credentialId") or "")
-                        if cid_b64:
-                            padded = cid_b64 + "=" * (-len(cid_b64) % 4)
-                            try:
-                                chosen_cid = base64.urlsafe_b64decode(padded)
-                            except Exception:
-                                chosen_cid = None
-                        if chosen_cid is None and matches:
-                            chosen_cid = matches[0].credential_id
-                        result = ConfirmResult(approved=True, credential_id=chosen_cid, uv=True)
-                    else:
-                        result = ConfirmResult(approved=False, cancelled=False)
+                    with self._lock:
+                        messages = list(ui_box)
+                        ui_box.clear()
+                        ui_event.clear()
+                    answer: ConfirmResult | None = None
+                    for msg in messages:
+                        action = str(msg.get("action") or "").lower()
+                        if action == "select":
+                            # The bar switched account; nothing is approved yet.
+                            selected_cid = decode_credential_id(msg) or selected_cid
+                        elif action == "approve":
+                            answer = ConfirmResult(
+                                approved=True,
+                                credential_id=decode_credential_id(msg) or selected_cid,
+                                uv=True,
+                            )
+                            break
+                        elif action in ("cancel", "deny", "dismiss"):
+                            answer = ConfirmResult(approved=False, cancelled=False)
+                            break
+                        # Anything else is not an answer and leaves the prompt open.
+                    if answer is not None:
+                        ui_answered.set()
+                        result = answer
+                        break
+                if fp_done.is_set() and fp_matched[0]:
+                    result = ConfirmResult(approved=True, credential_id=selected_cid, uv=True)
                     break
                 time.sleep(0.05)
         finally:
@@ -466,10 +579,12 @@ class VirtualAuthenticator:
         store: passkey_store.ProtonPasskeyStore,
         confirm_fn: Callable[..., ConfirmResult],
         send_packet: Callable[[bytes], None],
+        notify_fn: Callable[[str, dict[str, Any]], None] | None = None,
     ) -> None:
         self._store = store
         self._confirm = confirm_fn
         self._send_packet = send_packet
+        self._notify = notify_fn
 
         self._send_lock = threading.Lock()
         self._next_cid = 0x00010001
@@ -490,6 +605,7 @@ class VirtualAuthenticator:
         # Multi-credential GetNextAssertion buffer
         self._next_assertions: list[dict[str, Any]] = []
         self._next_expiry: float = 0.0
+        self._next_owner_cid: int = 0
 
     def _emit_message(self, cid: int, cmd: int, payload: bytes) -> None:
         packets = encode_ctaphid_packets(cid, cmd, payload)
@@ -529,6 +645,11 @@ class VirtualAuthenticator:
                     return
                 self._handle_init(cid, data)
                 return
+
+            # A new message on this channel abandons one still being reassembled.
+            if self._rx_cid == cid:
+                self._rx_cid = None
+                self._rx_buf.clear()
 
             if cid == CID_BROADCAST or cid not in self._channels:
                 self._emit_error(cid, HID_ERR_INVALID_CHANNEL)
@@ -573,9 +694,13 @@ class VirtualAuthenticator:
         else:
             new_cid = cid
             self._channels.add(new_cid)
-            # Re-init on an existing channel resets any in-flight reassembly.
+            # Re-init on an existing channel resets any in-flight reassembly and
+            # aborts its pending request, as CTAPHID resynchronisation requires.
             if self._rx_cid == cid:
                 self._rx_cid = None
+            with self._busy_lock:
+                if self._active_cid == cid and self._cancel_event is not None:
+                    self._cancel_event.set()
         resp = nonce + struct.pack(
             ">IBBBBB",
             new_cid,
@@ -636,9 +761,10 @@ class VirtualAuthenticator:
             if ctap_cmd == CTAP2_GET_INFO:
                 status, body = self._ctap2_get_info()
             elif ctap_cmd == CTAP2_GET_ASSERTION:
+                self._next_owner_cid = cid
                 status, body = self._ctap2_get_assertion(cbor_args, cancel_ev, keepalive_status)
             elif ctap_cmd == CTAP2_GET_NEXT_ASSERTION:
-                status, body = self._ctap2_get_next_assertion()
+                status, body = self._ctap2_get_next_assertion(cid)
             elif ctap_cmd == CTAP2_SELECTION:
                 status, body = self._ctap2_selection(cancel_ev, keepalive_status)
             elif ctap_cmd == CTAP2_MAKE_CREDENTIAL:
@@ -654,7 +780,8 @@ class VirtualAuthenticator:
             else:
                 status, body = CTAP2_ERR_INVALID_COMMAND, None
         except Exception as exc:
-            print(f"passkey_uhid: CTAP2 handler error: {exc}", file=sys.stderr, flush=True)
+            # Type only: an exception message could quote request or key material.
+            print(f"passkey_uhid: CTAP2 handler error: {type(exc).__name__}", file=sys.stderr, flush=True)
             status, body = CTAP2_ERR_OPERATION_DENIED, None
         finally:
             # CRITICAL: stop and join keepalive BEFORE emitting the final CBOR
@@ -758,6 +885,7 @@ class VirtualAuthenticator:
                 file=sys.stderr,
                 flush=True,
             )
+            self._explain_allow_list_miss(rp_id, allow_ids)
             keepalive_status[0] = KEEPALIVE_UPNEEDED
             if cancel_ev.wait(timeout=CONFIRM_TIMEOUT_S):
                 return CTAP2_ERR_KEEPALIVE_CANCEL, None
@@ -841,7 +969,47 @@ class VirtualAuthenticator:
         )
         return CTAP2_OK, first
 
-    def _ctap2_get_next_assertion(self) -> tuple[int, dict[int, Any] | None]:
+    def _explain_allow_list_miss(self, rp_id: str, allow_ids: list[bytes] | None) -> None:
+        """The site named specific passkeys and none is ours, though we hold one for it.
+
+        That is the case that looks broken from the outside (the app waits and
+        nothing appears), so say so in the bar and leave a trace that tells the
+        two lists apart. Credential ids are public identifiers; only their
+        length and a short digest are logged.
+        """
+        if not allow_ids:
+            return
+        try:
+            held = self._store.find_matches(rp_id, None)
+        except Exception:
+            return
+        if not held:
+            return
+
+        def digest(raw: bytes) -> str:
+            return f"{len(raw)}:{hashlib.sha256(raw).hexdigest()[:8]}"
+
+        asked = " ".join(digest(cid) for cid in allow_ids[:8])
+        ours = " ".join(digest(meta.credential_id) for meta in held[:8])
+        print(
+            f"passkey_uhid: rp={rp_id} asked for [{asked}] but Proton Pass holds [{ours}]",
+            file=sys.stderr,
+            flush=True,
+        )
+        if self._notify is not None:
+            self._notify(
+                "flash",
+                {
+                    "tone": "info",
+                    "text": "This sign-in asks for a passkey that is not the one in Proton Pass",
+                    "durationMs": 4000,
+                },
+            )
+
+    def _ctap2_get_next_assertion(self, cid: int = 0) -> tuple[int, dict[int, Any] | None]:
+        # Only the channel that ran GetAssertion may collect the rest.
+        if cid != self._next_owner_cid:
+            return CTAP2_ERR_NOT_ALLOWED, None
         if not self._next_assertions or time.monotonic() > self._next_expiry:
             self._next_assertions = []
             return CTAP2_ERR_NOT_ALLOWED, None
@@ -850,23 +1018,6 @@ class VirtualAuthenticator:
 
 
 # ── CLI entry points ──────────────────────────────────────────────────────────
-
-
-def send_reply(payload_json: str, sock_path: str | None = None) -> int:
-    path = sock_path or runtime_socket_path()
-    try:
-        data = json.loads(payload_json)
-        if not isinstance(data, dict):
-            return 1
-        raw = json.dumps(data, separators=(",", ":")).encode("utf-8")
-        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
-            s.settimeout(2.0)
-            s.connect(path)
-            s.sendall(raw)
-        return 0
-    except Exception as exc:
-        print(f"passkey_uhid --reply error: {exc}", file=sys.stderr)
-        return 1
 
 
 def run_daemon(session_dir: str, pass_cli: str) -> int:
@@ -884,10 +1035,22 @@ def run_daemon(session_dir: str, pass_cli: str) -> int:
         return 3
 
     store = passkey_store.ProtonPasskeyStore(pass_cli=pass_cli, session_dir=session_dir)
-    # Pre-warm passkey index in background so UHID device comes up immediately.
-    threading.Thread(target=lambda: store.refresh_index(force=True), name="fido2-index", daemon=True).start()
 
-    broker = UserConfirmationBroker()
+    def refresh_index_async() -> None:
+        # Off the socket and UHID threads; the store coalesces overlapping requests.
+        def rebuild() -> None:
+            try:
+                count = len(store.refresh_index(force=True))
+                print(f"passkey_uhid: passkey index refreshed ({count} passkeys)", file=sys.stderr, flush=True)
+            except Exception as exc:
+                print(f"passkey_uhid: index refresh failed: {type(exc).__name__}", file=sys.stderr, flush=True)
+
+        threading.Thread(target=rebuild, name="fido2-index", daemon=True).start()
+
+    # Pre-warm passkey index in background so UHID device comes up immediately.
+    refresh_index_async()
+
+    broker = UserConfirmationBroker(on_refresh=refresh_index_async)
     broker.start()
 
     stop_flag = threading.Event()
@@ -904,7 +1067,7 @@ def run_daemon(session_dir: str, pass_cli: str) -> int:
         except OSError:
             pass
 
-    auth = VirtualAuthenticator(store, broker.confirm, send_report)
+    auth = VirtualAuthenticator(store, broker.confirm, send_report, notify_fn=_notify_omarchy_shell)
 
     try:
         os.write(uhid_fd, pack_uhid_create2())
@@ -942,10 +1105,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--session-dir", default=passkey_store.DEFAULT_SESSION_DIR)
     parser.add_argument("--pass-cli", default="")
     parser.add_argument("--reply", default="", help="Send JSON reply to running passkey_uhid daemon")
+    parser.add_argument("--refresh", action="store_true", help="Ask the running daemon to rebuild its passkey index")
     args = parser.parse_args(argv)
 
     if args.reply:
         return send_reply(args.reply)
+    if args.refresh:
+        return send_refresh()
     return run_daemon(args.session_dir, args.pass_cli)
 
 

@@ -21,7 +21,6 @@ import select
 import struct
 import sys
 import time
-from typing import Optional
 from urllib.parse import parse_qs, unquote, urlparse
 
 import fetch
@@ -50,7 +49,7 @@ class Totp:
         return (int(now // self.period) + 1) * self.period
 
 
-def _b32(secret: str) -> Optional[bytes]:
+def _b32(secret: str) -> bytes | None:
     if not isinstance(secret, str):
         return None
     cleaned = "".join(secret.split()).replace("-", "").upper().rstrip("=")
@@ -62,7 +61,7 @@ def _b32(secret: str) -> Optional[bytes]:
         return None
 
 
-def parse_totp(uri: str) -> Optional[Totp]:
+def parse_totp(uri: str) -> Totp | None:
     """Accept an otpauth:// URI or a bare base32 seed. Unsupported variants return None."""
     if not isinstance(uri, str):
         return None

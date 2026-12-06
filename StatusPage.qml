@@ -39,28 +39,29 @@ FocusScope {
   // Loading skeleton.
   Column {
     anchors.fill: parent
+    anchors.topMargin: Style.space(8)
     visible: root.kind === "loading"
-    spacing: Style.space(10)
+    spacing: Style.space(16)
 
     Repeater {
       model: 7
-      RowLayout {
+      Row {
         required property int index
-        width: parent.width
-        spacing: Style.space(10)
+        x: Style.spacing.lg
+        spacing: Style.spacing.xl
         opacity: shimmer.value * (1 - index * 0.1)
 
         Rectangle {
-          implicitWidth: Style.space(30)
-          implicitHeight: Style.space(30)
+          width: Style.space(28)
+          height: Style.space(28)
           radius: Style.cornerRadius
           color: panel.faint
         }
-        ColumnLayout {
-          Layout.fillWidth: true
-          spacing: Style.space(5)
-          Rectangle { implicitWidth: Style.space(120 + (index * 37) % 80); implicitHeight: Style.space(9); radius: Math.min(3, Style.cornerRadius); color: panel.faint }
-          Rectangle { implicitWidth: Style.space(80 + (index * 53) % 90); implicitHeight: Style.space(7); radius: Math.min(3, Style.cornerRadius); color: panel.faint }
+        Column {
+          anchors.verticalCenter: parent.verticalCenter
+          spacing: Style.space(6)
+          Rectangle { width: Style.space(120 + (index * 37) % 80); height: Style.space(9); radius: Math.min(3, Style.cornerRadius); color: panel.faint }
+          Rectangle { width: Style.space(80 + (index * 53) % 90); height: Style.space(7); radius: Math.min(3, Style.cornerRadius); color: panel.faint }
         }
       }
     }
@@ -71,8 +72,8 @@ FocusScope {
       SequentialAnimation on value {
         running: root.kind === "loading" && root.visible && Style.duration(700) > 0
         loops: Animation.Infinite
-        NumberAnimation { from: 1; to: 0.45; duration: Style.duration(700); easing.type: Easing.OutCubic }
-        NumberAnimation { from: 0.45; to: 1; duration: Style.duration(700); easing.type: Easing.OutCubic }
+        NumberAnimation { from: 1; to: 0.45; duration: Style.duration(700); easing.type: Easing.InOutSine }
+        NumberAnimation { from: 0.45; to: 1; duration: Style.duration(700); easing.type: Easing.InOutSine }
       }
     }
   }

@@ -51,7 +51,9 @@ WantedBy=default.target
 EOF
 
 systemctl --user daemon-reload
-systemctl --user enable --now omarchy-proton-pass-fido2.service
+systemctl --user enable omarchy-proton-pass-fido2.service
+# Restart rather than start: after a plugin update the running daemon is the old code.
+systemctl --user restart omarchy-proton-pass-fido2.service
 sleep 1
 systemctl --user --no-pager status omarchy-proton-pass-fido2.service || true
 

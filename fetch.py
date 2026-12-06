@@ -19,7 +19,7 @@ import subprocess
 import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from typing import IO, Optional
+from typing import IO
 
 
 DEFAULT_CLI_TIMEOUT = 60
@@ -95,7 +95,7 @@ def _timeout_text(value) -> str:
     return ""
 
 
-def run_cli(cli: str, args: list[str], timeout: Optional[float] = None) -> subprocess.CompletedProcess[str]:
+def run_cli(cli: str, args: list[str], timeout: float | None = None) -> subprocess.CompletedProcess[str]:
     limit = DEFAULT_CLI_TIMEOUT if timeout is None else timeout
     try:
         return subprocess.run(
@@ -263,7 +263,37 @@ def _extra_totp_uri(item: dict) -> str:
     return ""
 
 
-def sanitize_item(item: dict, vault_name: str) -> Optional[dict]:
+MAX_PASSKEY_DOMAINS = 16
+PASSKEY_DOMAIN_RE = re.compile(r"^[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?$")
+
+
+def passkey_metadata(payload: dict) -> tuple[int, list[str]]:
+    """Count a login's passkeys and list their relying-party domains.
+
+    Only the public `rp_id` / `domain` strings are read. The key envelope
+    (`content`), credential ids and user handles are never touched.
+    """
+    passkeys = payload.get("passkeys") if isinstance(payload, dict) else None
+    if not isinstance(passkeys, list):
+        return 0, []
+    count = 0
+    domains: list[str] = []
+    for entry in passkeys:
+        if not isinstance(entry, dict):
+            continue
+        count += 1
+        domain = (_text(entry.get("rp_id")) or _text(entry.get("domain"))).lower()
+        if (
+            domain
+            and domain not in domains
+            and len(domains) < MAX_PASSKEY_DOMAINS
+            and PASSKEY_DOMAIN_RE.match(domain)
+        ):
+            domains.append(domain)
+    return count, domains
+
+
+def sanitize_item(item: dict, vault_name: str) -> dict | None:
     """Reduce a pass-cli item (with or without secrets) to display metadata only."""
     if not isinstance(item, dict) or not _text(item.get("id")):
         return None
@@ -287,6 +317,11 @@ def sanitize_item(item: dict, vault_name: str) -> Optional[dict]:
             or item.get("has_totp") is True
         )
         out["complete"] = bool(payload)
+        passkey_count, passkey_domains = passkey_metadata(payload)
+        if passkey_count > 0:
+            out["has_passkey"] = True
+            out["passkey_count"] = passkey_count
+            out["passkey_domains"] = passkey_domains
     elif item_type == "alias":
         out["email"] = (
             _text(item.get("alias_email"))
@@ -357,7 +392,7 @@ def vault_failure_warning(failures: list[dict]) -> dict:
     }
 
 
-def try_acquire_lock() -> Optional[IO[str]]:
+def try_acquire_lock() -> IO[str] | None:
     """Acquire a non-blocking exclusive lock.
 
     Returns an open file object on success, None when another process holds the
@@ -378,7 +413,7 @@ def try_acquire_lock() -> Optional[IO[str]]:
     except OSError as exc:
         raise LockOpenError("Could not open fetch lock") from exc
 
-    fd: Optional[IO[str]] = None
+    fd: IO[str] | None = None
     try:
         st = os.fstat(raw_fd)
         if not stat.S_ISREG(st.st_mode):
@@ -403,7 +438,7 @@ def try_acquire_lock() -> Optional[IO[str]]:
         raise
 
 
-def release_lock(fd: Optional[IO[str]]) -> None:
+def release_lock(fd: IO[str] | None) -> None:
     if fd is None:
         return
     try:

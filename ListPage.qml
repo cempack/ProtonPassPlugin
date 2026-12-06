@@ -69,7 +69,7 @@ Item {
       Layout.fillWidth: true
       placeholderText: panel.filter === "all"
         ? "Search " + pass.items.length + " items"
-        : "Search " + Model.filterLabel(panel.filter).toLowerCase()
+        : "Search " + Model.filterNoun(panel.filter)
       text: panel.query
       foreground: panel.foreground
       font.family: panel.fontFamily
@@ -113,6 +113,8 @@ Item {
           panel.copy(panel.cursorItem, "password")
         } else if (ctrl && event.key === Qt.Key_O) {
           panel.openWebsite()
+        } else if (ctrl && !shift && event.key === Qt.Key_P) {
+          panel.togglePin()
         } else if (ctrl && event.key === Qt.Key_Right) {
           panel.cycleFilter(1)
         } else if (ctrl && event.key === Qt.Key_Left) {
@@ -184,6 +186,7 @@ Item {
             item: rowLoader.modelData.item
             active: panel.opened
             multiVault: panel.vaults.length > 1
+            pinMark: rowLoader.modelData.section !== "Pinned"
             hasCursor: panel.cursor === cursorIndex
             code: item && item.hasTotp ? Model.liveCode(pass.liveCodes, item, pass.now) : null
             hint: panel.rowHint(item)
@@ -199,8 +202,10 @@ Item {
         }
       }
 
-      // Empty states.
+      // Empty states: what happened, and the one thing to do next.
       Column {
+        id: emptyState
+        readonly property string kind: panel.searching ? "search" : (pass.items.length === 0 ? "vault" : "filter")
         anchors.centerIn: parent
         width: parent.width - Style.space(32)
         visible: list.count === 0
@@ -218,8 +223,9 @@ Item {
           width: parent.width
           horizontalAlignment: Text.AlignHCenter
           wrapMode: Text.WordWrap
-          text: panel.searching ? "Nothing matches “" + panel.debouncedQuery.trim() + "”"
-            : pass.items.length === 0 ? "Your vaults are empty" : "No items here"
+          text: emptyState.kind === "search" ? "Nothing matches “" + panel.debouncedQuery.trim() + "”"
+            : emptyState.kind === "vault" ? "Your vaults are empty"
+            : "No " + Model.filterNoun(panel.filter) + (panel.vault !== "" ? " in this vault" : "")
           textFormat: Text.PlainText
           color: panel.foreground
           font.family: panel.fontFamily
@@ -229,12 +235,31 @@ Item {
           width: parent.width
           horizontalAlignment: Text.AlignHCenter
           wrapMode: Text.WordWrap
-          visible: panel.searching || panel.filter !== "all"
-          text: panel.filter !== "all" ? "Ctrl+← / Ctrl+→ to change the filter" : "Ctrl+N saves a new login"
+          text: emptyState.kind === "search" ? "Save it as a new login, or try fewer letters."
+            : emptyState.kind === "vault" ? "Logins you save here sync to every Proton Pass app."
+            : "Ctrl+← and Ctrl+→ switch between filters."
           textFormat: Text.PlainText
           color: panel.dim
           font.family: panel.fontFamily
           font.pixelSize: Style.font.caption
+        }
+        Item { width: 1; height: Style.space(4) }
+        Button {
+          anchors.horizontalCenter: parent.horizontalCenter
+          text: emptyState.kind === "filter" ? "Show all items" : "New login"
+          iconText: emptyState.kind === "filter" ? "" : "󰐕"
+          tooltipText: emptyState.kind === "filter" ? "" : "Ctrl+N"
+          bordered: true
+          foreground: panel.foreground
+          fontFamily: panel.fontFamily
+          onClicked: {
+            if (emptyState.kind === "filter") {
+              panel.setFilter("all")
+              panel.focusPage()
+            } else {
+              panel.openCreate("")
+            }
+          }
         }
       }
     }

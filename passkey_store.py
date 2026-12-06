@@ -38,7 +38,11 @@ FLAG_UV = 0x04  # User Verified
 FLAG_BE = 0x08  # Backup Eligibility (synced passkey)
 FLAG_BS = 0x10  # Backup State (synced passkey)
 
-DEFAULT_SESSION_DIR = os.path.expanduser("~/.local/share/omarchy-proton-pass")
+# The plugin's private pass-cli session (same resolution as fetch.py and PassService.qml).
+DEFAULT_SESSION_DIR = os.path.join(
+    os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share"),
+    "omarchy-proton-pass",
+)
 
 CURVE_BY_COSE_ID = {
     1: (ec.SECP256R1(), hashes.SHA256(), -7),   # P-256 / ES256
@@ -144,8 +148,16 @@ def _extract_cose_param(params: list[Any], label_int: int) -> dict[str, Any] | N
 def decode_proton_passkey(pk: dict[str, Any]) -> DecodedPasskey | None:
     """Decode a Proton Pass JSON passkey dict into a DecodedPasskey.
 
-    Returns None for unsupported algorithms (e.g. post-quantum ML-DSA).
+    Returns None for unsupported algorithms (e.g. post-quantum ML-DSA) and for
+    any entry whose fields are not the expected types.
     """
+    try:
+        return _decode_proton_passkey(pk)
+    except (TypeError, ValueError, AttributeError, OverflowError):
+        return None
+
+
+def _decode_proton_passkey(pk: dict[str, Any]) -> DecodedPasskey | None:
     raw = _to_bytes(pk.get("content"))
     if not raw or len(raw) > 65536:
         return None
@@ -301,9 +313,13 @@ class ProtonPasskeyStore:
         self._cli_explicit = pass_cli
         self._session_dir = session_dir
         self._index_ttl_s = index_ttl_s
+        # `_lock` guards the index for readers; `_refresh_lock` lets one rebuild
+        # run at a time without blocking sign-ins that can use the current index.
         self._lock = threading.Lock()
+        self._refresh_lock = threading.Lock()
         self._index: list[PasskeyMeta] = []
         self._last_refresh: float = 0.0
+        self._build_started_at: float = 0.0
 
     def _run_cli(self, args: list[str], timeout: float = 25.0) -> dict[str, Any] | None:
         cli = resolve_pass_cli(self._cli_explicit)
@@ -328,61 +344,99 @@ class ProtonPasskeyStore:
         return data if isinstance(data, dict) else None
 
     def refresh_index(self, force: bool = False) -> list[PasskeyMeta]:
+        """Return the passkey index, rebuilding it from pass-cli when stale or forced.
+
+        Readers keep using the current index while a rebuild runs. A forced
+        request that arrives during a rebuild waits for it and then rebuilds
+        once more, so it always sees items synced after it was made; requests
+        already covered by a newer rebuild return without calling pass-cli.
+        """
+        requested_at = time.monotonic()
         with self._lock:
-            now = time.monotonic()
-            if not force and self._index and (now - self._last_refresh) < self._index_ttl_s:
+            if not force and self._is_fresh(requested_at):
+                return list(self._index)
+        with self._refresh_lock:
+            with self._lock:
+                covered = self._last_refresh >= self._build_started_at >= requested_at
+                if covered or (not force and self._is_fresh(time.monotonic())):
+                    return list(self._index)
+                previous = list(self._index)
+                self._build_started_at = time.monotonic()
+            entries = self._build_index(previous)
+            with self._lock:
+                if entries is not None:
+                    self._index = entries
+                    self._last_refresh = time.monotonic()
                 return list(self._index)
 
-            vaults_doc = self._run_cli(["vault", "list"], timeout=15.0)
-            if not vaults_doc:
-                return list(self._index)
+    def _is_fresh(self, now: float) -> bool:
+        # An empty index is still an answer: a vault without passkeys must not
+        # relist every item on each WebAuthn request.
+        return self._last_refresh > 0 and (now - self._last_refresh) < self._index_ttl_s
 
-            entries: list[PasskeyMeta] = []
-            for vault in vaults_doc.get("vaults") or []:
-                share_id = str(vault.get("share_id") or "")
-                if not share_id:
+    def _build_index(self, previous: list[PasskeyMeta]) -> list[PasskeyMeta] | None:
+        """List every active login's passkeys. None when the vaults cannot be listed."""
+        vaults_doc = self._run_cli(["vault", "list"], timeout=15.0)
+        if not vaults_doc:
+            return None
+
+        entries: list[PasskeyMeta] = []
+        for vault in vaults_doc.get("vaults") or []:
+            if not isinstance(vault, dict):
+                continue
+            share_id = str(vault.get("share_id") or "")
+            if not share_id:
+                continue
+            # `--flag=value` keeps ids that start with a dash from parsing as options.
+            items_doc = self._run_cli(
+                [
+                    "item", "list", f"--share-id={share_id}",
+                    "--filter-type", "login", "--filter-state", "active", "--show-secrets",
+                ],
+                timeout=30.0,
+            )
+            if not items_doc:
+                # One vault failing to list must not forget its passkeys.
+                entries.extend(entry for entry in previous if entry.share_id == share_id)
+                continue
+            for item in items_doc.get("items") or []:
+                if not isinstance(item, dict):
                     continue
-                items_doc = self._run_cli(
-                    ["item", "list", "--share-id", share_id, "--show-secrets"],
-                    timeout=30.0,
-                )
-                if not items_doc:
+                item_id = str(item.get("id") or "")
+                content_wrap = item.get("content")
+                if not item_id or not isinstance(content_wrap, dict):
                     continue
-                for item in items_doc.get("items") or []:
-                    item_id = str(item.get("id") or "")
-                    content_wrap = item.get("content") or {}
-                    title = str(content_wrap.get("title") or "")
-                    inner = content_wrap.get("content") or {}
-                    for val in inner.values():
-                        if not isinstance(val, dict):
+                title = str(content_wrap.get("title") or "")
+                inner = content_wrap.get("content")
+                if not isinstance(inner, dict):
+                    continue
+                for val in inner.values():
+                    if not isinstance(val, dict):
+                        continue
+                    for pk in val.get("passkeys") or []:
+                        if not isinstance(pk, dict):
                             continue
-                        for pk in val.get("passkeys") or []:
-                            if not isinstance(pk, dict):
-                                continue
-                            decoded = decode_proton_passkey(pk)
-                            if decoded is None:
-                                continue
-                            try:
-                                entries.append(
-                                    PasskeyMeta(
-                                        share_id=share_id,
-                                        item_id=item_id,
-                                        title=title,
-                                        rp_id=decoded.rp_id,
-                                        rp_name=decoded.rp_name,
-                                        credential_id=decoded.credential_id,
-                                        user_handle=decoded.user_handle,
-                                        user_name=decoded.user_name,
-                                        user_display_name=decoded.user_display_name,
-                                        algorithm=decoded.algorithm,
-                                    )
+                        decoded = decode_proton_passkey(pk)
+                        if decoded is None:
+                            continue
+                        try:
+                            entries.append(
+                                PasskeyMeta(
+                                    share_id=share_id,
+                                    item_id=item_id,
+                                    title=title,
+                                    rp_id=decoded.rp_id,
+                                    rp_name=decoded.rp_name,
+                                    credential_id=decoded.credential_id,
+                                    user_handle=decoded.user_handle,
+                                    user_name=decoded.user_name,
+                                    user_display_name=decoded.user_display_name,
+                                    algorithm=decoded.algorithm,
                                 )
-                            finally:
-                                decoded.wipe()
-
-            self._index = entries
-            self._last_refresh = time.monotonic()
-            return list(entries)
+                            )
+                        finally:
+                            decoded.wipe()
+        return entries
 
     def find_matches(
         self,
@@ -395,7 +449,9 @@ class ProtonPasskeyStore:
 
         entries = self.refresh_index(force=False)
         matches = _filter_matches(entries, target_rp, allow_ids)
-        if not matches and (time.monotonic() - self._last_refresh) > 15.0:
+        with self._lock:
+            index_age = time.monotonic() - self._last_refresh
+        if not matches and index_age > 15.0:
             entries = self.refresh_index(force=True)
             matches = _filter_matches(entries, target_rp, allow_ids)
         return matches
@@ -403,13 +459,16 @@ class ProtonPasskeyStore:
     def load_for_signing(self, meta: PasskeyMeta) -> DecodedPasskey | None:
         """Fetch and decode the private key for one specific passkey on demand."""
         doc = self._run_cli(
-            ["item", "view", "--share-id", meta.share_id, "--item-id", meta.item_id],
+            ["item", "view", f"--share-id={meta.share_id}", f"--item-id={meta.item_id}"],
             timeout=15.0,
         )
         if not doc:
             return None
         item = doc.get("item") if isinstance(doc.get("item"), dict) else doc
-        inner = ((item.get("content") or {}).get("content") or {}) if isinstance(item, dict) else {}
+        content_wrap = item.get("content") if isinstance(item, dict) else None
+        inner = content_wrap.get("content") if isinstance(content_wrap, dict) else None
+        if not isinstance(inner, dict):
+            return None
         for val in inner.values():
             if not isinstance(val, dict):
                 continue

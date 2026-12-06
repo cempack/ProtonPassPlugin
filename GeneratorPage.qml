@@ -26,9 +26,10 @@ FocusScope {
     words: words, separator: separator, capitalise: capitalise
   })
   readonly property var strength: Model.generatorStrength(options)
-  readonly property color strengthColor: strength.level <= 1 ? panel.urgent
-    : strength.level === 2 ? Util.mix(panel.urgent, panel.foreground, 0.35)
-    : Util.mix(panel.foreground, panel.accent, 0.35)
+  // Only a weak setting is flagged; from Good up the meter is plain foreground.
+  readonly property color strengthColor: strength.level <= 0 ? panel.urgent
+    : strength.level === 1 ? Util.mix(panel.urgent, panel.foreground, 0.5)
+    : panel.foreground
   readonly property color digitColor: Util.mix(panel.foreground, panel.accent, 0.45)
   readonly property color symbolColor: Util.mix(panel.foreground, panel.urgent, 0.42)
 
@@ -193,6 +194,50 @@ FocusScope {
       }
     }
 
+    // Actions, right under the result they act on.
+    RowLayout {
+      Layout.fillWidth: true
+      spacing: Style.space(6)
+
+      Button {
+        Layout.fillWidth: true
+        text: "Regenerate"
+        iconText: "󰑐"
+        iconSpinning: pass.generating
+        bordered: true
+        foreground: panel.foreground
+        fontFamily: panel.fontFamily
+        onClicked: root.regenerate()
+      }
+      Button {
+        Layout.fillWidth: true
+        text: "New login"
+        iconText: "󰐕"
+        enabled: pass.generated !== ""
+        bordered: true
+        foreground: panel.foreground
+        fontFamily: panel.fontFamily
+        onClicked: panel.openCreate(pass.generated)
+      }
+      Button {
+        Layout.fillWidth: true
+        text: panel.canAutofill ? "Fill" : "Copy"
+        iconText: panel.canAutofill ? "󰌋" : "󰆏"
+        enabled: pass.generated !== ""
+        selected: true
+        bordered: true
+        foreground: panel.foreground
+        fontFamily: panel.fontFamily
+        onClicked: panel.canAutofill ? root.fill() : root.copy()
+      }
+    }
+
+    PanelSeparator {
+      Layout.fillWidth: true
+      foreground: panel.foreground
+      strength: 0.08
+    }
+
     // Length / words.
     ColumnLayout {
       Layout.fillWidth: true
@@ -270,43 +315,6 @@ FocusScope {
     }
 
     Item { Layout.fillHeight: true }
-
-    RowLayout {
-      Layout.fillWidth: true
-      spacing: Style.space(6)
-
-      Button {
-        Layout.fillWidth: true
-        text: "Regenerate"
-        iconText: "󰑐"
-        iconSpinning: pass.generating
-        bordered: true
-        foreground: panel.foreground
-        fontFamily: panel.fontFamily
-        onClicked: root.regenerate()
-      }
-      Button {
-        Layout.fillWidth: true
-        text: "New login"
-        iconText: "󰐕"
-        enabled: pass.generated !== ""
-        bordered: true
-        foreground: panel.foreground
-        fontFamily: panel.fontFamily
-        onClicked: panel.openCreate(pass.generated)
-      }
-      Button {
-        Layout.fillWidth: true
-        text: panel.canAutofill ? "Fill" : "Copy"
-        iconText: panel.canAutofill ? "󰌋" : "󰆏"
-        enabled: pass.generated !== ""
-        selected: true
-        bordered: true
-        foreground: panel.foreground
-        fontFamily: panel.fontFamily
-        onClicked: panel.canAutofill ? root.fill() : root.copy()
-      }
-    }
   }
 
   component Option: RowLayout {

@@ -3,7 +3,9 @@
 
 All secrets stay inside this short-lived process:
   - Passwords and fields are fetched directly via `pass-cli item view` (never
-    passed through QML memory or argv).
+    passed through QML memory or argv). The item is read once as JSON, which
+    pass-cli answers about twice as fast as a `pass://` field URI, and only the
+    requested field is kept.
   - Clipboard injection uses `wl-copy --sensitive` so Omarchy's clipboard
     history never records secrets, then triggers Hyprland's key-state paste
     (`CTRL+V` in GUI apps, `CTRL+SHIFT+V` in terminals) so it works reliably on
@@ -21,11 +23,11 @@ import hashlib
 import json
 import os
 import re
+import socket
 import subprocess
 import sys
 import time
 import unicodedata
-from typing import Optional
 
 import fetch
 
@@ -303,7 +305,7 @@ def parse_excluded_apps(raw: str) -> set[str]:
     return {entry.strip().lower() for entry in re.split(r"[,\n]+", raw or "") if entry.strip()}
 
 
-def is_browser_window(win: dict, extra_excluded: Optional[set[str]] = None) -> bool:
+def is_browser_window(win: dict, extra_excluded: set[str] | None = None) -> bool:
     if not isinstance(win, dict):
         return False
     tags = {normalize_tag(tag) for tag in (win.get("tags") or [])}
@@ -346,7 +348,7 @@ def process_comm(pid: int) -> str:
     if not pid or pid <= 0:
         return ""
     try:
-        with open(f"/proc/{pid}/comm", "r", encoding="utf-8", errors="ignore") as fh:
+        with open(f"/proc/{pid}/comm", encoding="utf-8", errors="ignore") as fh:
             return fh.read().strip()
     except OSError:
         return ""
@@ -389,7 +391,7 @@ def _norm_token(value: str) -> str:
     return re.sub(r"[^a-z0-9]+", "", _strip_accents(value).lower())
 
 
-def fcitx_matches_window(ic: Optional[dict], win: dict) -> bool:
+def fcitx_matches_window(ic: dict | None, win: dict) -> bool:
     """Confirm the focused fcitx5 InputContext belongs to the active Hyprland window."""
     if not ic:
         return False
@@ -517,8 +519,8 @@ def is_logged_out_chat_window(win: dict) -> bool:
 
 def detect_sso_provider(
     win: dict,
-    atspi_info: Optional[dict] = None,
-    fcitx_ic: Optional[dict] = None,
+    atspi_info: dict | None = None,
+    fcitx_ic: dict | None = None,
 ) -> str:
     """Detect well-known OAuth/SSO providers from window title, AT-SPI2 context, or launcher popups."""
     if not isinstance(win, dict):
@@ -615,7 +617,7 @@ def is_auth_dialog_window(win: dict) -> bool:
     return bool(AUTH_TITLE_RE.search(title))
 
 
-def parse_fcitx_debug_info(text: str) -> Optional[dict]:
+def parse_fcitx_debug_info(text: str) -> dict | None:
     """Return the focused, enabled fcitx5 InputContext, if any."""
     for match in FCITX_IC_RE.finditer(text or ""):
         if match.group("focus") != "1":
@@ -639,12 +641,15 @@ def parse_fcitx_debug_info(text: str) -> Optional[dict]:
 
 
 def classify_field_kind(
-    fcitx_ic: Optional[dict],
-    atspi_info: Optional[dict],
+    fcitx_ic: dict | None,
+    atspi_info: dict | None,
     is_terminal: bool,
     auth_dialog: bool = False,
 ) -> tuple[str, str]:
-    """Return (kind, confidence): confidence is 'explicit' | 'dialog' | 'sensitive' | 'generic' | 'none'."""
+    """Return (kind, confidence).
+
+    confidence is 'explicit' | 'dialog' | 'form' | 'sensitive' | 'generic' | 'none'.
+    """
     # Multiline composers/editors are never login/email/password/OTP fields.
     if fcitx_ic and fcitx_ic.get("isMultiline"):
         return "multiline", "generic"
@@ -667,6 +672,16 @@ def classify_field_kind(
                 return "email", "explicit"
             if not explicit_fcitx_password and NON_AUTH_LABEL_RE.search(label):
                 return "non-auth", "none"
+            # An unlabelled text field beside a password field is the login half of a form.
+            if (
+                atspi_info.get("formHasPassword")
+                and not explicit_fcitx_password
+                and not is_terminal
+                and not (fcitx_ic and fcitx_ic.get("isEmail"))
+            ):
+                if fcitx_ic and fcitx_ic.get("isDigit"):
+                    return "otp", "dialog"
+                return "login-text", "form"
     if fcitx_ic:
         if fcitx_ic.get("isPassword"):
             return "password", "explicit"
@@ -690,7 +705,49 @@ def classify_field_kind(
     return ("terminal", "generic") if is_terminal else ("none", "none")
 
 
+def hyprland_request_socket_path() -> str:
+    sig = os.environ.get("HYPRLAND_INSTANCE_SIGNATURE") or ""
+    if not sig:
+        return ""
+    runtime = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+    return os.path.join(runtime, "hypr", sig, ".socket.sock")
+
+
+def hyprland_request(command: str, timeout: float = 0.5) -> str | None:
+    """One request on Hyprland's command socket; None when it cannot be reached.
+
+    This is what hyprctl does, without starting a process for every poll.
+    """
+    path = hyprland_request_socket_path()
+    if not path:
+        return None
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+            sock.settimeout(timeout)
+            sock.connect(path)
+            sock.sendall(command.encode("utf-8"))
+            chunks = []
+            while True:
+                chunk = sock.recv(8192)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                if sum(len(part) for part in chunks) > 1_048_576:
+                    return None
+        return b"".join(chunks).decode("utf-8", errors="replace")
+    except OSError:
+        return None
+
+
 def query_active_window() -> dict:
+    raw = hyprland_request("j/activewindow")
+    if raw is not None:
+        try:
+            data = json.loads(raw)
+            if isinstance(data, dict):
+                return data
+        except json.JSONDecodeError:
+            pass
     try:
         proc = subprocess.run(
             ["hyprctl", "activewindow", "-j"],
@@ -706,7 +763,7 @@ def query_active_window() -> dict:
         return {}
 
 
-def query_cursor_pos() -> Optional[dict]:
+def query_cursor_pos() -> dict | None:
     try:
         proc = subprocess.run(
             ["hyprctl", "cursorpos", "-j"],
@@ -737,7 +794,49 @@ def unescape_gvariant_string(raw: str) -> str:
     return text
 
 
-def query_fcitx_focused() -> Optional[dict]:
+_fcitx_bus = None
+_fcitx_bus_failed = False
+
+
+def _fcitx_debug_info_inprocess() -> str | None:
+    """fcitx5's DebugInfo over a kept session-bus connection; None if unavailable."""
+    global _fcitx_bus, _fcitx_bus_failed
+    if _fcitx_bus_failed:
+        return None
+    try:
+        import gi
+
+        gi.require_version("Gio", "2.0")
+        from gi.repository import Gio, GLib
+
+        if _fcitx_bus is None:
+            _fcitx_bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        reply = _fcitx_bus.call_sync(
+            "org.fcitx.Fcitx5",
+            "/controller",
+            "org.fcitx.Fcitx.Controller1",
+            "DebugInfo",
+            None,
+            GLib.VariantType("(s)"),
+            Gio.DBusCallFlags.NO_AUTO_START,
+            500,
+            None,
+        )
+        return str(reply.unpack()[0])
+    except ImportError:
+        _fcitx_bus_failed = True
+        return None
+    except Exception:
+        # fcitx5 not running right now, or the call timed out: try again next time.
+        return None
+
+
+def query_fcitx_focused() -> dict | None:
+    text = _fcitx_debug_info_inprocess()
+    if text is not None:
+        return parse_fcitx_debug_info(text)
+    if not _fcitx_bus_failed:
+        return None
     try:
         proc = subprocess.run(
             [
@@ -762,13 +861,68 @@ def query_fcitx_focused() -> Optional[dict]:
         return None
 
 
-def query_atspi_focused(target_pid: int = 0, app_class: str = "") -> Optional[dict]:
+FORM_CONTAINER_ROLES = frozenset({"form", "dialog", "alert", "panel", "filler", "section", "grouping", "document web", "frame"})
+
+
+def _form_has_password_field(focused, deadline: float, max_nodes: int = 160) -> bool:
+    """True when a password entry shares the focused field's form.
+
+    A text field next to a password field is the username or email half of a
+    login form, whatever its label says. Looks at up to four enclosing
+    containers and a bounded number of their descendants.
+    """
+    budget = [max_nodes]
+
+    def contains_password(node, depth: int, skip) -> bool:
+        if node is None or depth > 6 or budget[0] <= 0 or time.monotonic() > deadline:
+            return False
+        budget[0] -= 1
+        try:
+            if node != skip and (node.get_role_name() or "").lower() == "password text":
+                return True
+            count = min(node.get_child_count(), 24)
+        except Exception:
+            return False
+        for idx in range(count):
+            try:
+                child = node.get_child_at_index(idx)
+            except Exception:
+                continue
+            if contains_password(child, depth + 1, skip):
+                return True
+        return False
+
+    node = focused
+    for _ in range(4):
+        try:
+            node = node.get_parent()
+        except Exception:
+            return False
+        if node is None:
+            return False
+        try:
+            role = (node.get_role_name() or "").lower()
+        except Exception:
+            return False
+        if role in FORM_CONTAINER_ROLES and contains_password(node, 0, focused):
+            return True
+        if role in {"frame", "document web", "dialog"}:
+            # The window itself was searched: nothing further up belongs to this form.
+            return False
+    return False
+
+
+def query_atspi_focused(target_pid: int = 0, app_class: str = "") -> dict | None:
     """Best-effort fast AT-SPI2 lookup for focused text field label and geometry."""
     try:
         import gi
 
         gi.require_version("Atspi", "2.0")
         from gi.repository import Atspi
+
+        # A hung application must not stall the watcher: AT-SPI calls block on
+        # D-Bus, and the deadline below can only be checked between them.
+        Atspi.set_timeout(250, 250)
     except Exception:
         return None
 
@@ -883,6 +1037,12 @@ def query_atspi_focused(target_pid: int = 0, app_class: str = "") -> Optional[di
             except Exception:
                 pass
             context = " · ".join(context_parts)[:200]
+            form_has_password = False
+            if role != "password text":
+                try:
+                    form_has_password = _form_has_password_field(focused, deadline)
+                except Exception:
+                    form_has_password = False
             rect = None
             try:
                 ext = focused.get_extents(Atspi.CoordType.SCREEN)
@@ -890,7 +1050,14 @@ def query_atspi_focused(target_pid: int = 0, app_class: str = "") -> Optional[di
                     rect = {"x": int(ext.x), "y": int(ext.y), "width": int(ext.width), "height": int(ext.height)}
             except Exception:
                 pass
-            return {"role": role, "label": label, "context": context, "editable": editable, "rect": rect}
+            return {
+                "role": role,
+                "label": label,
+                "context": context,
+                "editable": editable,
+                "rect": rect,
+                "formHasPassword": form_has_password,
+            }
     except Exception:
         return None
     return None
@@ -900,7 +1067,7 @@ def inspect_target(
     excluded_raw: str = "",
     include_atspi: bool = True,
     include_cursor: bool = True,
-    win: Optional[dict] = None,
+    win: dict | None = None,
 ) -> dict:
     win = query_active_window() if win is None else win
     excluded = parse_excluded_apps(excluded_raw)
@@ -970,7 +1137,7 @@ def hash_clipboard_bytes(data: bytes) -> str:
     return hashlib.sha256(normalized if normalized else data).hexdigest()
 
 
-def _list_clipboard_types() -> Optional[list[str]]:
+def _list_clipboard_types() -> list[str] | None:
     try:
         listed = subprocess.run(
             ["wl-paste", "--list-types"],
@@ -985,7 +1152,7 @@ def _list_clipboard_types() -> Optional[list[str]]:
         return None
 
 
-def save_clipboard() -> Optional[tuple[str, bytes]]:
+def save_clipboard() -> tuple[str, bytes] | None:
     """Capture current non-sensitive clipboard bytes in memory."""
     try:
         types = _list_clipboard_types()
@@ -1044,7 +1211,7 @@ def set_sensitive_clipboard(value: str) -> bool:
         return False
 
 
-def restore_clipboard(saved: Optional[tuple[str, bytes]], expected_hash: str) -> None:
+def restore_clipboard(saved: tuple[str, bytes] | None, expected_hash: str) -> None:
     """Restore previous clipboard only if it still holds the secret we wrote."""
     current = clipboard_sha256()
     if expected_hash:
@@ -1119,7 +1286,7 @@ def send_key_state(mods: str, key: str, hold_sec: float = 0.045) -> bool:
                 pass
 
 
-def wait_for_target_focus(target_address: str, timeout_sec: float = 0.9) -> Optional[dict]:
+def wait_for_target_focus(target_address: str, timeout_sec: float = 0.9) -> dict | None:
     """Wait for the overlay/panel to close and focus to return to target_address."""
     if not target_address:
         return None
@@ -1140,9 +1307,57 @@ def _valid_uri_part(value: str, allow_slash: bool = False) -> bool:
     return True
 
 
+SIMPLE_FIELD_RE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
+
+# The item being filled, as pass-cli returned it. Lives only for this short
+# process, so a login fill reads its username and password with one call.
+_item_docs: dict[tuple[str, str, str], dict | None] = {}
+
+
+def _load_item_doc(cli: str, share_id: str, item_id: str) -> tuple[dict | None, str]:
+    key = (cli, share_id, item_id)
+    if key in _item_docs:
+        return _item_docs[key], "ready" if _item_docs[key] is not None else "error"
+    result = fetch.run_cli(
+        cli,
+        ["item", "view", f"--share-id={share_id}", f"--item-id={item_id}", "--output", "json"],
+        timeout=15,
+    )
+    if result.returncode != 0:
+        detail = result.stderr or result.stdout or ""
+        return None, fetch.classify(detail, result.returncode)
+    try:
+        doc = json.loads(result.stdout or "")
+    except json.JSONDecodeError:
+        doc = None
+    _item_docs[key] = doc if isinstance(doc, dict) else None
+    return _item_docs[key], "ready" if _item_docs[key] is not None else "error"
+
+
+def _field_from_item_doc(doc: dict, field: str) -> str | None:
+    """A top-level field of the item's own content ("" when empty), or None if it has no such field."""
+    item = doc.get("item") if isinstance(doc.get("item"), dict) else doc
+    content = item.get("content") if isinstance(item.get("content"), dict) else {}
+    if field == "note":
+        value = content.get("note")
+    else:
+        _, payload = fetch._tagged(item)
+        value = payload.get(field)
+    return value if isinstance(value, str) else None
+
+
 def fetch_field_secret(cli: str, share_id: str, item_id: str, field: str) -> tuple[str, str]:
     if not (_valid_uri_part(share_id) and _valid_uri_part(item_id) and _valid_uri_part(field, allow_slash=True)):
         return "", "error"
+    if SIMPLE_FIELD_RE.match(field):
+        doc, status = _load_item_doc(cli, share_id, item_id)
+        if doc is None and status != "error":
+            # A session problem: the slower lookup below would only hit it again.
+            return "", status
+        value = _field_from_item_doc(doc, field) if doc is not None else None
+        if value is not None:
+            return value, "ready"
+    # Extra fields and custom sections: let pass-cli resolve the path.
     uri = f"pass://{share_id}/{item_id}/{field}"
     result = fetch.run_cli(cli, ["item", "view", uri], timeout=15)
     if result.returncode != 0:
@@ -1243,6 +1458,7 @@ def perform_fill(request: dict) -> dict:
     auto_submit = bool(request.get("autoSubmit"))
     excluded = parse_excluded_apps(str(request.get("excludedApps") or ""))
     wait_ms = _safe_wait_ms(request.get("waitMs"))
+    started = time.monotonic()
 
     if not target_address:
         return {"ok": False, "status": "no-target", "message": "No target text field."}
@@ -1326,8 +1542,11 @@ def perform_fill(request: dict) -> dict:
     if auto_submit:
         steps.append(("key", "Return"))
 
-    # Let the overlay/panel finish unmapping and confirm focus returned to the exact target.
-    time.sleep(wait_ms / 1000.0)
+    # Let the overlay/panel finish unmapping and confirm focus returned to the exact
+    # target. Reading the secret already took a while; only wait out the rest.
+    remaining = wait_ms / 1000.0 - (time.monotonic() - started)
+    if remaining > 0:
+        time.sleep(remaining)
     win = wait_for_target_focus(target_address, timeout_sec=0.9)
     if win is None:
         return {"ok": False, "status": "focus-changed", "message": "Target window lost focus; cancelled autofill."}
@@ -1355,11 +1574,13 @@ def perform_fill(request: dict) -> dict:
     last_hash = ""
     try:
         for index, (kind, payload) in enumerate(steps):
-            # Re-verify target window before every subsequent step.
-            if index > 0:
-                current = query_active_window()
-                if str(current.get("address") or "").strip() != target_address:
-                    return {"ok": False, "status": "focus-changed", "message": "Focus changed during autofill."}
+            # Re-verify the target right before every step, the first included:
+            # saving the clipboard above can take long enough for focus to move.
+            current = query_active_window()
+            if str(current.get("address") or "").strip() != target_address:
+                return {"ok": False, "status": "focus-changed", "message": "Focus changed during autofill."}
+            if is_browser_window(current, excluded) or is_self_window(current):
+                return {"ok": False, "status": "browser", "message": "Browser or excluded app active; autofill blocked."}
             if kind == "paste":
                 ok, chunk_hash = paste_chunk(payload, is_terminal)
                 if chunk_hash:
@@ -1381,6 +1602,32 @@ def perform_fill(request: dict) -> dict:
             restore_clipboard(saved_clip, last_hash)
 
 
+def perform_copy(request: dict) -> dict:
+    """Copy one field of an item to the clipboard, marked sensitive."""
+    cli = str(request.get("cli") or "pass-cli").strip() or "pass-cli"
+    share_id = str(request.get("shareId") or "").strip()
+    item_id = str(request.get("itemId") or "").strip()
+    field = str(request.get("field") or "password").strip()
+    if not share_id or not item_id or not field:
+        return {"ok": False, "status": "error", "message": "Missing item to copy."}
+    value, status = fetch_field_secret(cli, share_id, item_id, field)
+    if status != "ready":
+        return {"ok": False, "status": status, "message": "Could not read this field."}
+    if not value:
+        return {"ok": False, "status": "empty", "message": "This field is empty."}
+    if not set_sensitive_clipboard(value):
+        return {"ok": False, "status": "clipboard", "message": "Could not write to the clipboard."}
+    return {"ok": True, "status": "copied"}
+
+
+def _read_request() -> dict | None:
+    try:
+        req = json.loads(sys.stdin.read() or "{}")
+    except json.JSONDecodeError:
+        return None
+    return req if isinstance(req, dict) else {}
+
+
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description="Omarchy Proton Pass autofill helper")
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -1390,23 +1637,23 @@ def main(argv: list[str]) -> int:
     p_inspect.add_argument("--no-atspi", action="store_true")
 
     sub.add_parser("fill")
+    sub.add_parser("copy")
 
     args = parser.parse_args(argv[1:])
     if args.cmd == "inspect":
         fetch.emit(inspect_target(args.exclude, include_atspi=not args.no_atspi))
         return 0
-    if args.cmd == "fill":
-        raw = sys.stdin.read()
-        try:
-            req = json.loads(raw or "{}")
-        except json.JSONDecodeError:
-            fetch.emit({"ok": False, "status": "error", "message": "Invalid autofill request."})
+    if args.cmd in ("fill", "copy"):
+        req = _read_request()
+        if req is None:
+            fetch.emit({"ok": False, "status": "error", "message": "Invalid request."})
             return 0
         try:
-            fetch.emit(perform_fill(req if isinstance(req, dict) else {}))
+            fetch.emit(perform_fill(req) if args.cmd == "fill" else perform_copy(req))
         except Exception:
             # Never leak secrets via tracebacks or exception strings.
-            fetch.emit({"ok": False, "status": "error", "message": "Autofill failed unexpectedly."})
+            message = "Autofill failed unexpectedly." if args.cmd == "fill" else "Copy failed unexpectedly."
+            fetch.emit({"ok": False, "status": "error", "message": message})
         return 0
     return 1
 

@@ -17,6 +17,8 @@ import "Model.js" as Model
 //  - After filling a password/login for an item that has 2FA, automatically hands off into
 //    a live 6-digit 2FA bar (with countdown TotpRing) for that same window so multi-step
 //    logins like Discord's 6-digit auth screen are 1 click away.
+//  - Scrolling over the bar steps through the matched logins (or passkey accounts) in place.
+//  - After generating and filling a password, offers for 12 seconds to save it as a new login.
 Item {
   id: root
   visible: false
@@ -28,6 +30,7 @@ Item {
   property string excludedApps: ""
   property var pluginSettings: ({})
   property var cachedItems: []
+  property var cachedChoices: ({})
   property string cachedEmail: ""
   property var activeField: null
   property string dismissedKey: ""
@@ -47,6 +50,22 @@ Item {
   property var passkeyReq: null
   property int passkeyIdx: 0
   property string passkeyStatusText: ""
+  // True while fprintd-verify is waiting for a finger on the reader.
+  property bool passkeyFpWaiting: false
+
+  // Which matched login the bar offers; the mouse wheel steps through them.
+  property int matchIdx: 0
+  property bool cycled: false
+  property real _wheelTravel: 0
+
+  // A password the bar just generated, offered for saving as a new login. It
+  // lives in memory only: the bar widget collects it in-process, and it is
+  // dropped on dismiss, on timeout and the moment it is handed over.
+  property var pendingSave: null            // { title, password }
+  property bool _saveAccepted: false
+  property string _generatedForSave: ""     // generated password while its fill is in flight
+  property string _generatedTitle: ""
+  readonly property bool saveOfferActive: pendingSave !== null && !_saveAccepted
 
   property string flashText: ""
   property string flashTone: "success"    // success | error | info
@@ -72,6 +91,7 @@ Item {
   property bool _dispHandoff: false
   property bool _dispPasskey: false
   property bool _dispPasskeyFp: false
+  property bool _dispSave: false
   property string _dispTotpCode: ""
   property int _dispTotpRemaining: 0
   property real _dispTotpFraction: 0
@@ -83,11 +103,16 @@ Item {
   readonly property bool busyAction: directPass.creatingAlias || directPass.generating
   readonly property bool showingFlash: flashText !== ""
   readonly property bool passkeyActive: passkeyReq !== null
-  readonly property bool handoffActive: handoffItem !== null && handoffTarget !== null
+  // The 2FA bar steps aside when the window is back on a login field: the
+  // sign-in did not move on to a code, so a 2FA button would be wrong there.
+  readonly property bool onLoginField: !!activeField && activeField.show === true
+    && (fieldKind === "password" || fieldKind === "email" || fieldKind === "login-text")
+  readonly property bool handoffActive: handoffItem !== null && handoffTarget !== null && !onLoginField
     && (!activeField || !activeField.address || String(activeField.address) === String(handoffTarget.address || ""))
   readonly property bool showingPrompt: !showingFlash
     && (passkeyActive
       || busyAction
+      || saveOfferActive
       || handoffActive
       || (promptMode !== "off"
         && activeField !== null
@@ -99,9 +124,7 @@ Item {
     ? String(activeField.field.kind || "") : ""
   readonly property string ssoProvider: {
     if (!activeField) return ""
-    if (typeof Model.detectSsoProvider === "function")
-      return String(Model.detectSsoProvider(activeField) || "")
-    return String(activeField.ssoProvider || "")
+    return String(Model.detectSsoProvider(activeField) || "")
   }
   readonly property string targetLabel: {
     if (!activeField) return ""
@@ -111,16 +134,17 @@ Item {
 
   readonly property var matchedItems: {
     if (!showingPrompt || !activeField || cachedItems.length === 0) return []
-    if (typeof Model.detectSsoProvider === "function")
-      return Model.matchItemsForApp(cachedItems, activeField, fieldKind)
-    return Model.matchItemsForApp(
-      cachedItems,
-      String(activeField.appClass || ""),
-      String(activeField.title || ""),
-      fieldKind
-    )
+    return Model.applyAppChoice(Model.matchItemsForApp(cachedItems, activeField, fieldKind), cachedItems, cachedChoices, activeField)
   }
-  readonly property var matchedItem: matchedItems.length > 0 ? matchedItems[0] : null
+  // Identity of the current matches: the selection resets only when they change,
+  // not on every watcher line that rebuilds the same list.
+  readonly property string matchedKeys: matchedItems.map(function(entry) { return Model.itemKey(entry) }).join("|")
+  onMatchedKeysChanged: {
+    cycled = false
+    matchIdx = 0
+  }
+  readonly property var matchedItem: matchedItems.length > 0
+    ? matchedItems[Math.max(0, Math.min(matchIdx, matchedItems.length - 1))] : null
   readonly property int extraMatchCount: Math.max(0, matchedItems.length - 1)
   readonly property var directAction: matchedItem
     ? Model.primaryAutofillAction(matchedItem, activeField)
@@ -179,6 +203,7 @@ Item {
     _dispHandoff = false
     _dispPasskey = false
     _dispPasskeyFp = false
+    _dispSave = false
 
     if (showingFlash) {
       _dispItem = null
@@ -196,7 +221,7 @@ Item {
       var accts = Array.isArray(passkeyReq.accounts) ? passkeyReq.accounts : []
       var idx = accts.length > 0 ? Math.max(0, Math.min(passkeyIdx, accts.length - 1)) : 0
       var acct = accts.length > 0 ? accts[idx] : null
-      var hasFp = passkeyReq.hasFingerprint === true
+      var hasFp = passkeyReq.hasFingerprint === true && passkeyFpWaiting
       _dispItem = null
       _dispExtra = 0
       _dispPasskey = true
@@ -230,6 +255,19 @@ Item {
       _dispShow2faBtn = false
       return
     }
+    if (saveOfferActive) {
+      _dispItem = null
+      _dispExtra = 0
+      _dispSave = true
+      _dispPrimary = "Save to Proton Pass?"
+      _dispSecondary = String(pendingSave.title || "")
+      _dispPrimaryBtn = "Save"
+      _dispPrimaryKind = "save"
+      _dispSecondaryBtn = ""
+      _dispSecondaryKind = ""
+      _dispShow2faBtn = false
+      return
+    }
     if (handoffActive && handoffItem) {
       _dispItem = handoffItem
       _dispExtra = 0
@@ -251,8 +289,13 @@ Item {
     _dispShow2faBtn = false
     if (matchedItem) {
       _dispPrimary = String(matchedItem.title || "Login")
-      var emailHint = String(matchedItem.email || matchedItem.aliasEmail || "").trim()
+      var emailHint = String(matchedItem.email || "").trim()
       if (emailHint.indexOf("@") < 1) emailHint = ""
+      // Once the wheel has stepped through several matches, say which one this is.
+      if (cycled && matchedItems.length > 1) {
+        var position = (Math.max(0, Math.min(matchIdx, matchedItems.length - 1)) + 1) + "/" + matchedItems.length
+        emailHint = emailHint !== "" ? position + " · " + emailHint : position
+      }
       var isLoginStep = fieldKind === "email" || fieldKind === "login-text"
       var isPasswordStep = fieldKind === "password" || (directAction && directAction.mode === "password")
       _dispShowTotp = fieldKind === "otp" && matchedItem.hasTotp === true
@@ -323,6 +366,9 @@ Item {
   onShowingFlashChanged: syncSnapshot()
   onFlashTextChanged: syncSnapshot()
   onMatchedItemChanged: syncSnapshot()
+  onCycledChanged: syncSnapshot()
+  onSaveOfferActiveChanged: syncSnapshot()
+  onPasskeyFpWaitingChanged: syncSnapshot()
   onDirectActionChanged: syncSnapshot()
   onExtraMatchCountChanged: syncSnapshot()
   onFieldKindChanged: syncSnapshot()
@@ -333,7 +379,10 @@ Item {
   onHandoffActiveChanged: syncSnapshot()
   onHandoffItemChanged: syncSnapshot()
   onPasskeyReqChanged: syncSnapshot()
-  onPasskeyIdxChanged: syncSnapshot()
+  onPasskeyIdxChanged: {
+    syncSnapshot()
+    sendPasskeySelection()
+  }
   onPasskeyStatusTextChanged: syncSnapshot()
   onCurrentLiveCodeChanged: syncTotpSnapshot()
 
@@ -358,6 +407,7 @@ Item {
     if (parsed.ok) {
       cachedItems = parsed.items
       cachedEmail = parsed.email || cachedEmail
+      cachedChoices = parsed.appChoices
     }
   }
 
@@ -384,7 +434,7 @@ Item {
   }
 
   function activateHandoff(target, item) {
-    if (!target || !target.eligible || !item || item.hasTotp !== true) return
+    if (!target || !target.eligible || !item || item.hasTotp !== true || item.hasPasskey === true) return
     handoffTarget = target
     handoffItem = item
     handoffExpiry.restart()
@@ -421,6 +471,7 @@ Item {
     passkeyReq = null
     passkeyIdx = 0
     passkeyStatusText = ""
+    passkeyFpWaiting = false
     if (action === "approve") {
       clearHandoff()
       if (currentDismissKey !== "") dismissedKey = currentDismissKey
@@ -429,9 +480,102 @@ Item {
     Quickshell.execDetached(["python3", pluginFile("passkey_uhid.py"), "--reply", JSON.stringify(payload)])
   }
 
+  // Mouse wheel over the bar: step through the matched logins, or through the
+  // accounts of a passkey request, without opening the overlay.
+  function cyclePill(step) {
+    if (_dispBusy || _dispFlash) return false
+    if (passkeyActive) {
+      var accts = passkeyReq && Array.isArray(passkeyReq.accounts) ? passkeyReq.accounts : []
+      if (accts.length < 2) return false
+      passkeyIdx = (Math.max(0, Math.min(passkeyIdx, accts.length - 1)) + step + accts.length) % accts.length
+      return true
+    }
+    if (saveOfferActive || handoffActive || directPass.filling || matchedItems.length < 2) return false
+    cycled = true
+    matchIdx = (Math.max(0, Math.min(matchIdx, matchedItems.length - 1)) + step + matchedItems.length) % matchedItems.length
+    return true
+  }
+
+  // One step per wheel notch; a touchpad's stream of small deltas adds up to one.
+  function handlePillWheel(event) {
+    var delta = event.angleDelta.y !== 0 ? event.angleDelta.y : event.pixelDelta.y * 4
+    if (delta === 0) return
+    _wheelTravel += delta
+    wheelSettle.restart()
+    if (Math.abs(_wheelTravel) < 120) return
+    var step = _wheelTravel < 0 ? 1 : -1
+    _wheelTravel = 0
+    cyclePill(step)
+  }
+
+  // ── Post-generate "Save to Proton Pass?" ────────────────────────────────────
+
+  function offerSave(title, password) {
+    var value = String(password || "")
+    if (value === "") return
+    _saveAccepted = false
+    pendingSave = { title: String(title || ""), password: value }
+    saveOfferTimer.interval = 12000
+    saveOfferTimer.restart()
+  }
+
+  function dismissSaveOffer() {
+    saveOfferTimer.stop()
+    _saveAccepted = false
+    pendingSave = null
+  }
+
+  // Save: ask the bar widget to open the new-login form. Only the request goes
+  // over IPC; the widget collects the password in-process via takePendingSave().
+  function acceptSaveOffer() {
+    if (!pendingSave || _saveAccepted) return
+    _saveAccepted = true
+    saveOfferTimer.interval = 3000
+    saveOfferTimer.restart()
+    Quickshell.execDetached(["omarchy-shell", "-q", "io.github.cempack.proton-pass", "saveGenerated"])
+  }
+
+  // Hands the pending password to the caller exactly once and forgets it.
+  function takePendingSave() {
+    var pending = pendingSave
+    dismissSaveOffer()
+    return pending
+  }
+
+  function saveOfferExpired() {
+    var unclaimed = _saveAccepted ? pendingSave : null
+    dismissSaveOffer()
+    // Save was clicked but no bar widget came for the password (the plugin is
+    // not on a bar): leave it on the clipboard rather than lose it.
+    if (unclaimed) {
+      directPass.copyText(unclaimed.password, "Password", true)
+      flash("info", "Password copied. Add Proton Pass to the bar to save it", 4000)
+    }
+  }
+
+  // × on the bar.
+  function closePill() {
+    if (!passkeyActive && saveOfferActive) dismissSaveOffer()
+    else dismissForWindow()
+  }
+
+  // A fingerprint touch approves without a click, so the daemon has to know
+  // which account the bar is showing. Older daemons do not take this message.
+  function sendPasskeySelection() {
+    var req = passkeyReq
+    if (!req || req.selectable !== true) return
+    var accts = Array.isArray(req.accounts) ? req.accounts : []
+    if (accts.length < 2) return
+    var acct = accts[Math.max(0, Math.min(passkeyIdx, accts.length - 1))]
+    if (!acct || !acct.credentialId) return
+    Quickshell.execDetached(["python3", pluginFile("passkey_uhid.py"), "--reply",
+      JSON.stringify({ id: String(req.id || ""), action: "select", credentialId: String(acct.credentialId) })])
+  }
+
   function runPrimaryAction() {
     if (_dispBusy || _dispFlash) return
     if (_dispPrimaryKind === "passkey") sendPasskeyReply("approve")
+    else if (_dispPrimaryKind === "save") acceptSaveOffer()
     else if (_dispPrimaryKind === "totp") directFillTotp()
     else if (_dispPrimaryKind === "match") directFill()
     else if (_dispPrimaryKind === "email") directFillMyEmail()
@@ -511,7 +655,7 @@ Item {
     if (directAction.field) opts.field = directAction.field
     // Dismiss the current prompt first, then arm the post-password 2FA handoff.
     dismissForWindow()
-    if ((mode === "password" || mode === "login") && chosen.hasTotp === true) {
+    if (Model.wantsTotpHandoff(chosen, mode)) {
       _pendingHandoffTarget = capturedTarget
       _pendingHandoffItem = chosen
     }
@@ -523,6 +667,8 @@ Item {
 
   function dismissForWindow() {
     if (passkeyActive) {
+      // Cancelling a passkey also drops a 2FA bar it was covering.
+      clearHandoff()
       sendPasskeyReply("cancel")
       return
     }
@@ -532,8 +678,10 @@ Item {
   }
 
   function flash(tone, text, durationMs) {
-    flashText = String(text || "").trim()
+    // Tone first: the snapshot is taken when the text changes.
     flashTone = String(tone || "success")
+    flashText = String(text || "").trim()
+    syncSnapshot()
     if (flashText === "") return
     flashTimer.interval = durationMs || (flashTone === "error" ? 2800 : 1400)
     flashTimer.restart()
@@ -541,6 +689,8 @@ Item {
 
   Component.onCompleted: restartWatcher()
   Component.onDestruction: {
+    dismissSaveOffer()
+    _generatedForSave = ""
     flashTimer.stop()
     handoffExpiry.stop()
     watcherRetry.stop()
@@ -560,11 +710,17 @@ Item {
         root._pendingHandoffItem = null
         root.activateHandoff(ht, hi)
       }
+      if (root._generatedForSave !== "") {
+        var generatedPassword = root._generatedForSave
+        root._generatedForSave = ""
+        root.offerSave(root._generatedTitle, generatedPassword)
+      }
     }
     onFillingChanged: {
       if (!filling) Qt.callLater(function() {
         root._pendingHandoffTarget = null
         root._pendingHandoffItem = null
+        root._generatedForSave = ""
       })
     }
     onAliasCreated: function(aliasEmail) {
@@ -601,13 +757,19 @@ Item {
       generated = ""
       var captured = root._pendingTarget
       root._pendingTarget = null
+      var title = captured ? Model.targetAppLabel(captured) : ""
       if (captured && captured.eligible) {
         root.dismissForWindow()
-        directPass.autofillText(captured, pwd, "Password", false)
-      } else {
-        directPass.copyText(pwd, "Password", true)
-        root.flash("success", "Password copied")
+        if (directPass.autofillText(captured, pwd, "Password", false)) {
+          // Offered for saving once the fill has landed.
+          root._generatedForSave = pwd
+          root._generatedTitle = title
+          return
+        }
       }
+      directPass.copyText(pwd, "Password", true)
+      root.flash("success", "Password copied")
+      root.offerSave(title, pwd)
     }
     onGeneratingChanged: {
       if (!generating) Qt.callLater(function() {
@@ -635,6 +797,7 @@ Item {
     function onAutofillFailed(msg) {
       root._pendingHandoffTarget = null
       root._pendingHandoffItem = null
+      root._generatedForSave = ""
       if (msg) root.flash("error", msg)
     }
   }
@@ -645,8 +808,20 @@ Item {
   }
 
   Timer {
+    id: saveOfferTimer
+    interval: 12000
+    onTriggered: root.saveOfferExpired()
+  }
+
+  Timer {
+    id: wheelSettle
+    interval: 300
+    onTriggered: root._wheelTravel = 0
+  }
+
+  Timer {
     id: handoffExpiry
-    interval: 90000
+    interval: 60000
     onTriggered: root.clearHandoff()
   }
 
@@ -696,7 +871,8 @@ Item {
     function handoffTotp(payloadJson: string): string {
       var parsed = Model.parseJson(payloadJson)
       if (!parsed || typeof parsed !== "object") return "bad payload"
-      if (parsed.target && parsed.item) root.activateHandoff(parsed.target, parsed.item)
+      var handoffItem = Model.findItemByKey(root.cachedItems, parsed.item)
+      if (parsed.target && handoffItem) root.activateHandoff(parsed.target, handoffItem)
       return "ok"
     }
 
@@ -705,6 +881,7 @@ Item {
       if (!parsed || typeof parsed !== "object") return "bad payload"
       root.passkeyIdx = 0
       root.passkeyStatusText = ""
+      root.passkeyFpWaiting = parsed.hasFingerprint === true
       root.passkeyReq = parsed
       return "ok"
     }
@@ -712,20 +889,22 @@ Item {
     function passkeyStatus(payloadJson: string): string {
       var parsed = Model.parseJson(payloadJson)
       if (!parsed || typeof parsed !== "object") return "bad payload"
-      if (root.passkeyReq && (!parsed.id || String(parsed.id) === String(root.passkeyReq.id || "")))
+      if (root.passkeyReq && (!parsed.id || String(parsed.id) === String(root.passkeyReq.id || ""))) {
+        // The reader gave up (no match three times, or unavailable): stop pulsing.
+        if (parsed.fingerprint === false) root.passkeyFpWaiting = false
         root.passkeyStatusText = String(parsed.status || "")
+      }
       return "ok"
     }
 
     function passkeyClear(payloadJson: string): string {
       var parsed = Model.parseJson(payloadJson)
-      if (parsed && typeof parsed === "object" && parsed.id && root.passkeyReq
-          && String(parsed.id) !== String(root.passkeyReq.id || "")) {
-        return "ignored"
-      }
+      if (!parsed || typeof parsed !== "object") return "bad payload"
+      if (parsed.id && root.passkeyReq && String(parsed.id) !== String(root.passkeyReq.id || "")) return "ignored"
       root.passkeyReq = null
       root.passkeyIdx = 0
       root.passkeyStatusText = ""
+      root.passkeyFpWaiting = false
       if (parsed && typeof parsed === "object" && parsed.signed === true) {
         root.clearHandoff()
         if (root.currentDismissKey !== "") root.dismissedKey = root.currentDismissKey
@@ -735,7 +914,7 @@ Item {
     }
 
     function dismiss(): void {
-      root.dismissForWindow()
+      root.closePill()
     }
   }
 
@@ -834,6 +1013,16 @@ Item {
         onClicked: root.runPrimaryAction()
       }
 
+      // Scroll anywhere on the bar to step through matched logins or passkeys.
+      WheelHandler {
+        acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
+        target: null
+        onWheel: function(event) {
+          root.handlePillWheel(event)
+          event.accepted = true
+        }
+      }
+
       RowLayout {
         id: contentRow
         anchors.left: parent.left
@@ -841,9 +1030,10 @@ Item {
         anchors.verticalCenter: parent.verticalCenter
         anchors.leftMargin: pillCard.contentLeftInset
         anchors.rightMargin: pillCard.contentRightInset
-        spacing: Style.spacing.md
+        spacing: Style.spacing.lg
 
-        // Clean mark or matched item favicon.
+        // Leading mark. Every state uses the same 22px slot, so the title starts
+        // at the same place whether it follows a favicon, the shield or a glyph.
         Favicon {
           visible: !root._dispFlash && root._dispItem !== null
           Layout.alignment: Qt.AlignVCenter
@@ -855,22 +1045,42 @@ Item {
           fontFamily: Style.font.family
         }
 
-        PassIcon {
+        Item {
           visible: !root._dispFlash && root._dispItem === null && !root._dispPasskey
           Layout.alignment: Qt.AlignVCenter
+          implicitWidth: Style.space(22)
+          implicitHeight: Style.space(22)
           Layout.minimumWidth: implicitWidth
-          iconSize: Style.font.icon
-          color: root.ink
+
+          PassIcon {
+            anchors.centerIn: parent
+            iconSize: Style.space(18)
+            color: root.ink
+          }
         }
 
         Text {
+          id: passkeyGlyph
           visible: !root._dispFlash && root._dispPasskey
           Layout.alignment: Qt.AlignVCenter
+          Layout.preferredWidth: Style.space(22)
+          Layout.minimumWidth: Style.space(22)
+          horizontalAlignment: Text.AlignHCenter
           text: root._dispPasskeyFp ? "󰈷" : "󰌋"
           textFormat: Text.PlainText
           color: root.ink
           font.family: Style.font.family
-          font.pixelSize: Style.font.icon
+          font.pixelSize: Style.space(18)
+
+          // Breathes while the fingerprint reader is waiting for a touch.
+          SequentialAnimation on opacity {
+            running: root.pillVisible && root._dispPasskey && root._dispPasskeyFp && !root._dispFlash
+              && Style.duration(900) > 0
+            loops: Animation.Infinite
+            NumberAnimation { from: 1; to: 0.4; duration: Style.duration(900); easing.type: Easing.InOutSine }
+            NumberAnimation { from: 0.4; to: 1; duration: Style.duration(900); easing.type: Easing.InOutSine }
+            onStopped: passkeyGlyph.opacity = 1
+          }
         }
 
         Text {
@@ -888,9 +1098,10 @@ Item {
           Layout.fillWidth: true
           Layout.minimumWidth: Style.space(48)
           Layout.alignment: Qt.AlignVCenter
-          spacing: Style.spacing.md
+          spacing: Style.spacing.lg
 
           Text {
+            Layout.alignment: Qt.AlignBaseline
             text: root._dispPrimary
             textFormat: Text.PlainText
             color: root.ink
@@ -901,10 +1112,38 @@ Item {
             Layout.fillWidth: true
             Layout.minimumWidth: Style.space(48)
             Layout.preferredWidth: implicitWidth
-            Layout.maximumWidth: Style.space(160)
+            Layout.maximumWidth: Style.space(root._dispFlash ? 560 : (root._dispSave ? 200 : 160))
+          }
+
+          // The matched login also has a passkey. The bar cannot start a passkey
+          // sign-in (the app has to ask for one), so say where to find it.
+          Text {
+            id: passkeyHint
+            visible: !root._dispFlash && !root._dispPasskey && !root._dispSave
+              && root._dispItem !== null && root._dispItem.hasPasskey === true
+            Layout.alignment: Qt.AlignVCenter
+            Layout.minimumWidth: implicitWidth
+            text: "󰈷"
+            textFormat: Text.PlainText
+            color: passkeyHintMouse.containsMouse ? root.ink : root.mutedInk
+            font.family: Style.font.family
+            font.pixelSize: Style.font.body
+
+            MouseArea {
+              id: passkeyHintMouse
+              anchors.fill: parent
+              anchors.margins: -Style.space(4)
+              hoverEnabled: true
+              acceptedButtons: Qt.NoButton
+            }
+            PanelToolTip {
+              visible: passkeyHintMouse.containsMouse
+              text: "This login has a passkey. Pick the app's passkey or security key option and Proton Pass will answer."
+            }
           }
 
           Text {
+            Layout.alignment: Qt.AlignBaseline
             visible: !root._dispShowTotp && root._dispSecondary !== ""
             text: root._dispSecondary
             textFormat: Text.PlainText
@@ -915,7 +1154,7 @@ Item {
             Layout.fillWidth: true
             Layout.minimumWidth: 0
             Layout.preferredWidth: implicitWidth
-            Layout.maximumWidth: Style.space(120)
+            Layout.maximumWidth: Style.space(root._dispPasskey || root._dispExtra > 0 ? 200 : 120)
           }
 
           // Live 6-digit 2FA code + countdown ring (for 2FA handoff & OTP fields).
@@ -954,7 +1193,8 @@ Item {
           visible: !root._dispFlash && !root._dispBusy
           Layout.alignment: Qt.AlignVCenter
           Layout.minimumWidth: implicitWidth
-          spacing: Style.spacing.sm
+          Layout.leftMargin: Style.space(4)
+          spacing: Style.spacing.md
 
           // Native Omarchy Button for primary 1-click action.
           Button {
@@ -977,7 +1217,7 @@ Item {
             text: root._dispSecondaryBtn
             iconText: root._dispSecondaryKind === "alias" ? "󰗹" : ""
             tooltipText: root._dispSecondaryKind === "alias" ? "Create & fill hide-my-email alias"
-              : (root._dispSecondaryKind === "passkey-next" ? "Switch passkey account" : "Fill email only")
+              : (root._dispSecondaryKind === "passkey-next" ? "Switch passkey account (or scroll)" : "Fill email only")
             bordered: true
             foreground: root.ink
             fontFamily: Style.font.family
@@ -991,8 +1231,7 @@ Item {
             visible: root._dispShow2faBtn
             anchors.verticalCenter: parent.verticalCenter
             text: "2FA"
-            iconText: "󰦯"
-            tooltipText: "Fill 6-digit 2FA code"
+            tooltipText: "Fill the 2FA code"
             bordered: true
             foreground: root.ink
             fontFamily: Style.font.family
@@ -1003,11 +1242,11 @@ Item {
 
           // Pick another account (+N badge or search button).
           Button {
-            visible: !root._dispHandoff && !root._dispPasskey
+            visible: !root._dispHandoff && !root._dispPasskey && !root._dispSave
             anchors.verticalCenter: parent.verticalCenter
             text: root._dispExtra > 0 ? ("+" + root._dispExtra) : ""
             iconText: root._dispExtra > 0 ? "" : "󰍉"
-            tooltipText: "Choose another login"
+            tooltipText: root._dispExtra > 0 ? "Choose another login (or scroll to switch)" : "Choose another login"
             bordered: false
             foreground: root.ink
             fontFamily: Style.font.family
@@ -1020,11 +1259,12 @@ Item {
           PanelActionButton {
             anchors.verticalCenter: parent.verticalCenter
             iconText: "󰅖"
-            tooltipText: root._dispPasskey ? "Cancel passkey" : (root._dispHandoff ? "Close 2FA" : "Dismiss for this window")
+            tooltipText: root._dispPasskey ? "Cancel passkey"
+              : (root._dispSave ? "Not now" : (root._dispHandoff ? "Close 2FA" : "Dismiss for this window"))
             foreground: root.mutedInk
             hoverColor: root.ink
             fontFamily: Style.font.family
-            onClicked: root.dismissForWindow()
+            onClicked: root.closePill()
           }
         }
       }

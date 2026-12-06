@@ -205,7 +205,14 @@ FocusScope {
         Keys.onPressed: function(event) { root.fieldKey(event, passwordField) }
       }
 
-      FormLabel { text: "Password" }
+      FormLabel {
+        readonly property var strength: Model.passwordStrength(passwordField.text)
+        text: "Password"
+        note: strength.label !== "" ? "· " + strength.label : ""
+        noteColor: strength.level <= 0 ? panel.urgent
+          : strength.level === 1 ? Util.mix(panel.urgent, panel.foreground, 0.5)
+          : panel.dim
+      }
       RowLayout {
         Layout.fillWidth: true
         spacing: Style.space(4)
@@ -269,8 +276,11 @@ FocusScope {
   }
 
   component FormLabel: Row {
+    id: formLabel
     property alias text: labelText.text
     property bool required: false
+    property string note: ""
+    property color noteColor: panel.dim
     Layout.topMargin: Style.space(4)
     spacing: Style.space(4)
 
@@ -287,6 +297,14 @@ FocusScope {
       text: "required"
       textFormat: Text.PlainText
       color: panel.dim
+      font.family: panel.fontFamily
+      font.pixelSize: Style.font.caption
+    }
+    Text {
+      visible: formLabel.note !== ""
+      text: formLabel.note
+      textFormat: Text.PlainText
+      color: formLabel.noteColor
       font.family: panel.fontFamily
       font.pixelSize: Style.font.caption
     }
