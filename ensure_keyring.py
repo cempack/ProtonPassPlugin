@@ -4,8 +4,53 @@
 from __future__ import annotations
 
 import argparse
+import os
+import subprocess
+from pathlib import Path
 
 import keyring_store
+
+DROPIN_NAME = "omarchy-keyring-repair.conf"
+
+
+def dropin_path(home: str | None = None) -> Path:
+    base = Path(home or os.path.expanduser("~"))
+    return base / ".config/systemd/user/gnome-keyring-daemon.service.d" / DROPIN_NAME
+
+
+def dropin_text(script: Path) -> str:
+    # gnome-keyring writes multiline secrets (e.g. Proton VPN's certificate) unescaped into its
+    # plaintext keyring, then cannot parse the file at the next start: every app loses its key
+    # and Chromium browsers delete their cookies. Repair the file before the daemon reads it.
+    # The leading "-" keeps a missing or failing repair from ever stopping the daemon.
+    return (
+        "[Service]\n"
+        "# Managed by the Proton Pass plugin (ensure_keyring.py); rewritten on every plugin load.\n"
+        "# Escapes multiline secrets so gnome-keyring can load Omarchy's unlocked Default keyring.\n"
+        f"ExecStartPre=-/usr/bin/python3 {script} --repair-file\n"
+    )
+
+
+def install_repair_dropin(home: str | None = None, script: Path | None = None) -> str:
+    """Point the gnome-keyring pre-start repair at this installed script. Idempotent."""
+    script = (script or Path(__file__)).resolve()
+    plugins = Path(home or os.path.expanduser("~")) / ".config/omarchy/plugins"
+    if plugins.resolve() not in script.parents:
+        return "dropin=skipped"
+    path = dropin_path(home)
+    text = dropin_text(script)
+    try:
+        if path.read_text() == text:
+            return "dropin=ok"
+    except FileNotFoundError:
+        pass
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(text)
+    tmp.replace(path)
+    subprocess.run(["systemctl", "--user", "daemon-reload"], check=False,
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return "dropin=installed"
 
 
 def repair_file(home: str | None = None) -> str:
@@ -70,7 +115,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.repair_file:
         print(status)
         return 0
-    print(f"{status} {ensure_collection()}")
+    dropin = install_repair_dropin()
+    print(f"{status} {dropin} {ensure_collection()}")
     return 0
 
 

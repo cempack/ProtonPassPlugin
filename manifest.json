@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "io.github.cempack.proton-pass",
   "name": "Proton Pass",
-  "version": "2.2.1",
+  "version": "2.2.2",
   "author": "Elliot",
   "license": "MIT",
   "description": "Search Proton Pass, autofill any non-browser text field in Omarchy, sign in with passkeys, copy passwords and live 2FA codes, generate passwords and save logins.",
