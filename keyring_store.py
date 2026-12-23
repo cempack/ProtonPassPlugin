@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import os
 import re
 import tempfile
@@ -12,7 +11,6 @@ from pathlib import Path
 OMARCHY_LABEL = "Default keyring"
 GNOME_CREATE_LABEL = "Default Keyring"
 ITEM_FIELD = re.compile(r"^(item-type|display-name|secret|mtime|ctime)=")
-PEM_BLOCK = re.compile(r"-----BEGIN [^-]+-----.*?-----END [^-]+-----", re.S)
 
 
 def keyring_dir(home: str | None = None) -> Path:
@@ -56,124 +54,37 @@ def has_multiline_secrets(text: str) -> bool:
     return False
 
 
-def parse_keyring(text: str) -> list[dict]:
-    items: dict[str, dict] = {}
-    current_id: str | None = None
-    mode: str | None = None
-    attr: dict[str, str] = {}
-
-    def ensure_item(item_id: str) -> dict:
-        return items.setdefault(item_id, {"label": None, "secret": None, "attrs": {}, "mtime": "0", "ctime": "0"})
-
-    for line in text.splitlines():
-        if line.startswith("[") and line.endswith("]"):
-            name = line[1:-1]
-            if name == "keyring":
-                current_id = None
-                mode = None
-                continue
-            if ":attribute" in name:
-                current_id = name.split(":", 1)[0]
-                ensure_item(current_id)
-                mode = "attr"
-                attr = {}
-                continue
-            current_id = name
-            ensure_item(current_id)
-            mode = "item"
-            continue
-        if current_id is None:
-            continue
-        item = items[current_id]
-        if mode == "item":
-            if line.startswith("display-name="):
-                item["label"] = line.split("=", 1)[1]
-            elif line.startswith("mtime="):
-                item["mtime"] = line.split("=", 1)[1]
-            elif line.startswith("ctime="):
-                item["ctime"] = line.split("=", 1)[1]
-            elif line.startswith("secret="):
-                item["secret"] = line.split("=", 1)[1]
-                mode = "secret_cont"
-        elif mode == "secret_cont":
-            if ITEM_FIELD.match(line) or (line.startswith("[") and line.endswith("]")):
-                if line.startswith("[") and line.endswith("]"):
-                    name = line[1:-1]
-                    if ":attribute" in name:
-                        current_id = name.split(":", 1)[0]
-                        ensure_item(current_id)
-                        mode = "attr"
-                        attr = {}
-                    else:
-                        current_id = name
-                        ensure_item(current_id)
-                        mode = "item"
-                elif line.startswith("mtime="):
-                    item["mtime"] = line.split("=", 1)[1]
-                    mode = "item"
-                elif line.startswith("ctime="):
-                    item["ctime"] = line.split("=", 1)[1]
-                    mode = "item"
-                elif line.startswith("display-name="):
-                    item["label"] = line.split("=", 1)[1]
-                    mode = "item"
-                else:
-                    mode = "item"
-                continue
-            item["secret"] = (item["secret"] or "") + "\n" + line
-        elif mode == "attr":
-            if line.startswith("name="):
-                attr["name"] = line.split("=", 1)[1]
-            elif line.startswith("value="):
-                attr["value"] = line.split("=", 1)[1]
-                if "name" in attr:
-                    item["attrs"][attr["name"]] = attr.get("value", "")
-                attr = {}
-    return [item for item in items.values() if item["label"] and item["secret"] is not None]
+def escape_value(value: str) -> str:
+    """Escape a raw value the way g_key_file_set_string() would."""
+    escaped = value.replace("\\", "\\\\").replace("\n", "\\n").replace("\r", "\\r")
+    if escaped[:1] in (" ", "\t"):
+        escaped = ("\\s" if escaped[0] == " " else "\\t") + escaped[1:]
+    return escaped
 
 
-def durable_secret(label: str, secret: str) -> str:
-    if not secret or ("\n" not in secret and "\r" not in secret):
-        return secret
-    candidate = secret.replace("\r\n", "\n").replace("\r", "\n")
-    escaped_pem = PEM_BLOCK.sub(lambda match: match.group(0).replace("\n", "\\n"), candidate)
-    try:
-        payload = json.loads(escaped_pem.replace("\n", "\\n"))
-        dumped = json.dumps(payload, separators=(",", ":"))
-    except json.JSONDecodeError:
-        dumped = candidate.replace("\n", "\\n")
-    if "\n" in dumped or "\r" in dumped:
-        raise ValueError(f"could not flatten secret for {label!r}")
-    return dumped
+def escape_secrets(text: str) -> str:
+    """Escape every secret of a file gnome-keyring wrote raw; leave all other lines untouched.
 
-
-def render_keyring(items: list[dict]) -> str:
-    lines = [empty_keyring_text().rstrip(), ""]
-    for index, item in enumerate(items, start=1):
-        secret = durable_secret(item["label"], item["secret"])
-        lines.extend(
-            [
-                f"[{index}]",
-                "item-type=0",
-                f"display-name={item['label']}",
-                f"secret={secret}",
-                f"mtime={item.get('mtime') or '0'}",
-                f"ctime={item.get('ctime') or '0'}",
-                "",
-            ]
-        )
-        attrs = item.get("attrs") or {}
-        for attr_index, (name, value) in enumerate(attrs.items()):
-            lines.extend(
-                [
-                    f"[{index}:attribute{attr_index}]",
-                    f"name={name}",
-                    "type=string",
-                    f"value={value}",
-                    "",
-                ]
-            )
-    return "\n".join(lines).rstrip() + "\n"
+    A secret runs from "secret=" to the item's "mtime=" line. Only that marker ends it,
+    because a secret may itself contain lines that look like headers or keys.
+    """
+    out: list[str] = []
+    secret: list[str] | None = None
+    for line in text.split("\n"):
+        if secret is None:
+            if line.startswith("secret="):
+                secret = [line[len("secret=") :]]
+            else:
+                out.append(line)
+        elif line.startswith("mtime="):
+            out.append("secret=" + escape_value("\n".join(secret)))
+            out.append(line)
+            secret = None
+        else:
+            secret.append(line)
+    if secret is not None:
+        raise ValueError("unterminated secret; keyring file left untouched")
+    return "\n".join(out)
 
 
 def _atomic_write_private(path: Path, text: str) -> None:
@@ -206,9 +117,10 @@ def repair_keyring_file(path: Path) -> bool:
     if not path.exists():
         write_empty_keyring(path)
         return True
-    text = path.read_text()
+    # newline="" keeps any carriage return inside a secret exactly as it was.
+    with path.open(encoding="utf-8", newline="") as handle:
+        text = handle.read()
     if not has_multiline_secrets(text):
         return False
-    rendered = render_keyring(parse_keyring(text))
-    _atomic_write_private(path, rendered)
+    _atomic_write_private(path, escape_secrets(text))
     return True

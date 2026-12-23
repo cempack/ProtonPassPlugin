@@ -3,7 +3,8 @@
 
 from __future__ import annotations
 
-import json
+import configparser
+import re
 import tempfile
 import unittest
 from pathlib import Path
@@ -53,6 +54,11 @@ value=chrome_libsecret_os_crypt_password_v2
 """
 
 
+def unescape(value: str) -> str:
+    table = {"s": " ", "t": "\t", "n": "\n", "r": "\r", "\\": "\\"}
+    return re.sub(r"\\(.)", lambda m: table[m.group(1)], value)
+
+
 class KeyringStoreTests(unittest.TestCase):
     def test_detects_multiline_secret(self) -> None:
         self.assertTrue(keyring_store.has_multiline_secrets(MULTILINE_JSON))
@@ -62,37 +68,25 @@ class KeyringStoreTests(unittest.TestCase):
             )
         )
 
-    def test_parse_keeps_both_items(self) -> None:
-        items = keyring_store.parse_keyring(MULTILINE_JSON)
-        labels = [item["label"] for item in items]
-        self.assertEqual(
-            labels,
-            ["Password for 'demo' on 'Proton'", "Chromium Safe Storage"],
-        )
-        self.assertIn("\n", items[0]["secret"])
-        self.assertEqual(items[0]["attrs"]["service"], "Proton")
-
-    def test_durable_secret_is_single_line_json(self) -> None:
-        items = keyring_store.parse_keyring(MULTILINE_JSON)
-        fixed = keyring_store.durable_secret(items[0]["label"], items[0]["secret"])
-        self.assertNotIn("\n", fixed)
-        payload = json.loads(fixed)
-        self.assertEqual(payload["UID"], "abc")
-        self.assertIn("BEGIN PUBLIC KEY", payload["vpn"])
-
-    def test_rewrite_file_is_valid_and_preserves_labels(self) -> None:
+    def test_repair_preserves_every_secret_and_other_line(self) -> None:
+        tricky = ' lead\n[2]\n{"a":"x\\ny","b":"\\"q\\""}\r\nend\\\n'
+        raw = MULTILINE_JSON.replace("secret=single-line-secret", "secret=" + tricky)
+        raw = raw.replace("type=string\nvalue=Proton", "type=uint32\nvalue=7")
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "Default_keyring.keyring"
-            path.write_text(MULTILINE_JSON)
-            changed = keyring_store.repair_keyring_file(path)
-            self.assertTrue(changed)
-            text = path.read_text()
-            self.assertFalse(keyring_store.has_multiline_secrets(text))
-            items = keyring_store.parse_keyring(text)
-            self.assertEqual(len(items), 2)
-            self.assertEqual(items[0]["label"], "Password for 'demo' on 'Proton'")
-            self.assertEqual(items[1]["secret"], "single-line-secret")
-            self.assertEqual(json.loads(items[0]["secret"])["UID"], "abc")
+            path.write_bytes(raw.encode())
+            before = keyring_store.has_multiline_secrets(raw)
+            self.assertTrue(before and keyring_store.repair_keyring_file(path))
+            parsed = configparser.RawConfigParser(strict=True)
+            parsed.read_string(path.read_text())
+            self.assertEqual(unescape(parsed["2"]["secret"]), tricky)
+            self.assertIn("BEGIN PUBLIC KEY-----\n", unescape(parsed["1"]["secret"]))
+            self.assertEqual(parsed["1:attribute0"]["type"], "uint32")
+            self.assertFalse(keyring_store.repair_keyring_file(path))
+
+    def test_unterminated_secret_is_left_alone(self) -> None:
+        with self.assertRaises(ValueError):
+            keyring_store.escape_secrets("[1]\nsecret=a\nb\n")
 
     def test_rewrite_is_noop_when_already_valid(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
